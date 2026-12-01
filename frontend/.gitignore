@@ -10,6 +10,18 @@ lerna-debug.log*
 node_modules
 dist
 dist-ssr
+.vite
+coverage
+htmlcov
+.coverage
+.coverage.*
+*.tmp
+*.temp
+*.part
+*.swp
+*.swo
+*~
+~$*
 *.local
 
 # Editor directories and files

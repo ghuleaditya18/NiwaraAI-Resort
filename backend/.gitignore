@@ -12,6 +12,14 @@ env/
 __pycache__/
 *.py[cod]
 *.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+coverage/
+htmlcov/
 
 # Frontend dependencies
 node_modules/
@@ -19,6 +27,7 @@ node_modules/
 # Build files
 dist/
 build/
+.vite/
 
 # IDE files
 .vscode/
@@ -30,6 +39,37 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local databases, backups, and exports
+.local/
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.bak
+*.backup
+*.dump
+*.sql
+*.sql.gz
+
+# Private keys and certificate bundles
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.cer
+
+# Temporary files and exports
+*.tmp
+*.temp
+*.part
+*.swp
+*.swo
+*~
+~$*
 
 
 
