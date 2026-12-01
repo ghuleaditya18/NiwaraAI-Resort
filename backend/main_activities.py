@@ -1,13 +1,7 @@
-"""Isolated FastAPI application for the Activities Management module.
+"""Test-only Activities app retained for the legacy isolated API integration tests.
 
-Runs on port 8003 with its own database (newaraai_activities_dev).
-Only registers the auth router and the activities router.
-No Restaurant, Spa, Villas or Packages routers are mounted here.
-
-Usage:
-    # From backend/ directory, with .env.activities.local in place:
-    $env:ENV_FILE=".env.activities.local"
-    uvicorn main_activities:app --host 127.0.0.1 --port 8003 --reload
+Local development and runtime use the unified ``app.main:app`` entrypoint on
+port 8000 and the shared database configured by ``backend/.env``.
 """
 
 from __future__ import annotations

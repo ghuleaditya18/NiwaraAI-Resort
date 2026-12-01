@@ -28,7 +28,10 @@ class StayStatus(str, Enum):
 class VillaPropertySettings(TimestampMixin, Base):
     __tablename__ = "villa_property_settings"
     __table_args__ = (
-        CheckConstraint("late_checkout_grace_minutes >= 0", name="ck_villa_settings_grace_nonneg"),
+        CheckConstraint(
+            "late_checkout_grace_minutes BETWEEN 30 AND 60",
+            name="ck_villa_settings_grace_30_60",
+        ),
         CheckConstraint(
             "default_late_checkout_fee IS NULL OR default_late_checkout_fee >= 0",
             name="ck_villa_settings_fee_nonneg",
@@ -133,7 +136,6 @@ class VillaGuest(TimestampMixin, Base):
     country: Mapped[str | None] = mapped_column(String(100), default="India")
     notes: Mapped[str | None] = mapped_column(Text)
     preferences: Mapped[str | None] = mapped_column(Text)
-    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     bookings: Mapped[list[StayBooking]] = relationship("StayBooking", back_populates="guest")
 
 

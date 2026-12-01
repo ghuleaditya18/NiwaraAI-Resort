@@ -532,7 +532,15 @@ class TestInventoryModule(unittest.TestCase):
         )
         order_id = order_res.json()["id"]
 
-        # Attempt to transition to 'Preparing': MUST BE REJECTED (400)
+        # Transition through the required confirmation state first; starting
+        # preparation must then fail specifically because the recipe is short.
+        confirmed = self.client.patch(
+            f"/api/orders/{order_id}/status",
+            json={"status": "Confirmed"},
+            headers=self.manager_headers,
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+
         prep_fail = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Preparing"},

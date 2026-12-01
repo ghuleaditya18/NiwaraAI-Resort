@@ -52,39 +52,26 @@ DEFAULT_VEHICLE_CATEGORIES = [
 ACTIVE_TRIP_STATUSES = {
     TransportBookingStatus.ASSIGNED.value,
     TransportBookingStatus.DRIVER_EN_ROUTE.value,
+    TransportBookingStatus.PICKED.value,
+    # Protect legacy in-flight rows until they are migrated.
     TransportBookingStatus.IN_PROGRESS.value,
 }
 
 ALLOWED_TRIP_TRANSITIONS: dict[str, set[str]] = {
-    TransportBookingStatus.PENDING.value: {
-        TransportBookingStatus.CONFIRMED.value,
-        TransportBookingStatus.ASSIGNED.value,
-        TransportBookingStatus.CANCELLED.value,
-        TransportBookingStatus.NO_SHOW.value,
-    },
-    TransportBookingStatus.CONFIRMED.value: {
-        TransportBookingStatus.ASSIGNED.value,
-        TransportBookingStatus.CANCELLED.value,
-        TransportBookingStatus.NO_SHOW.value,
-    },
     TransportBookingStatus.ASSIGNED.value: {
         TransportBookingStatus.DRIVER_EN_ROUTE.value,
-        TransportBookingStatus.IN_PROGRESS.value,
-        TransportBookingStatus.CANCELLED.value,
-        TransportBookingStatus.NO_SHOW.value,
     },
     TransportBookingStatus.DRIVER_EN_ROUTE.value: {
-        TransportBookingStatus.IN_PROGRESS.value,
-        TransportBookingStatus.CANCELLED.value,
-        TransportBookingStatus.NO_SHOW.value,
+        TransportBookingStatus.PICKED.value,
     },
+    TransportBookingStatus.PICKED.value: {
+        TransportBookingStatus.COMPLETED.value,
+    },
+    # Legacy In Progress rows are presented as Picked and can finish their trip.
     TransportBookingStatus.IN_PROGRESS.value: {
         TransportBookingStatus.COMPLETED.value,
-        TransportBookingStatus.CANCELLED.value,
     },
     TransportBookingStatus.COMPLETED.value: set(),
-    TransportBookingStatus.CANCELLED.value: set(),
-    TransportBookingStatus.NO_SHOW.value: set(),
 }
 
 PAYMENT_METHOD_ENUM_MAP = {
@@ -304,7 +291,7 @@ def sync_vehicle_and_driver_operational_status(db: Session, vehicle_id: int | No
                     .filter(
                         TransportAssignment.vehicle_id == vehicle_id,
                         TransportAssignment.assignment_status.in_(
-                            [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.IN_PROGRESS.value]
+                            [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.PICKED.value, TransportBookingStatus.IN_PROGRESS.value]
                         ),
                     )
                     .first()
@@ -332,7 +319,7 @@ def sync_vehicle_and_driver_operational_status(db: Session, vehicle_id: int | No
                 .filter(
                     TransportAssignment.driver_id == driver_id,
                     TransportAssignment.assignment_status.in_(
-                        [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.IN_PROGRESS.value]
+                        [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.PICKED.value, TransportBookingStatus.IN_PROGRESS.value]
                     ),
                 )
                 .first()
@@ -415,11 +402,17 @@ def resolve_customer_for_stay(db: Session, stay) -> Customer | None:
     if not guest:
         return None
     if guest.phone:
-        matched = db.query(Customer).filter(Customer.phone == guest.phone).first()
+        matched = db.query(Customer).filter(
+            Customer.phone == guest.phone,
+            Customer.is_deleted.is_(False),
+        ).first()
         if matched:
             return matched
     if guest.email:
-        matched = db.query(Customer).filter(func.lower(Customer.email) == guest.email.lower()).first()
+        matched = db.query(Customer).filter(
+            func.lower(Customer.email) == guest.email.lower(),
+            Customer.is_deleted.is_(False),
+        ).first()
         if matched:
             return matched
     cust = Customer(
@@ -572,7 +565,12 @@ def generate_transport_invoice_pdf(db: Session, invoice: Invoice) -> Path:
         f"<b>Trip Details</b><br/>"
         f"Type: {escape(booking.booking_type if booking else 'Transport')}<br/>"
         f"Route: {escape(booking.pickup_location)} → {escape(booking.drop_location)}<br/>"
-        f"Pickup: {booking.pickup_date} {booking.pickup_time.strftime('%H:%M')} · Passengers: {booking.passenger_count}"
+        f"Pickup: {booking.pickup_date} {booking.pickup_time.strftime('%H:%M')} – {booking.estimated_end_time.strftime('%H:%M')}<br/>"
+        f"Passengers: {booking.passenger_count} · Distance: {money(booking.estimated_distance_km)} km<br/>"
+        f"Vehicle: {escape(booking.vehicle.vehicle_name if booking.vehicle else '—')}"
+        f"{f' ({escape(booking.vehicle.registration_number)})' if booking.vehicle else ''}<br/>"
+        f"Driver: {escape(booking.driver.driver_name if booking.driver else '—')}"
+        f"{f' · {escape(booking.driver.phone)}' if booking.driver else ''}"
         if booking
         else "<b>Trip Details</b><br/>Transport Service"
     )

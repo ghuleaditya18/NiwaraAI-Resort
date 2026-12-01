@@ -21,6 +21,7 @@ from app.models.spa import (
 
 
 CATEGORIES = [
+    ("Massage Therapy", "Massage treatments focused on tension relief and relaxation."),
     ("Facials & Skin Care", "Facial treatments focused on cleansing, hydration, and skin tone."),
     ("Ayurveda & Shirodhara", "Traditional Ayurvedic oil therapies and calming head treatments."),
     ("Body Scrubs & Polish", "Exfoliating treatments that leave skin feeling smooth and refreshed."),
@@ -138,7 +139,14 @@ def seed() -> dict[str, int]:
                 designation=designation,
                 phone=phone,
                 email=email,
-                specialization=specialization,
+                specialization="; ".join(
+                    sorted(token.strip() for token in specialization.split(";") if token.strip() in categories)
+                ) or None,
+                service_categories=[
+                    categories[token.strip()]
+                    for token in specialization.split(";")
+                    if token.strip() in categories
+                ],
                 is_therapist=True,
                 is_active=True,
             )

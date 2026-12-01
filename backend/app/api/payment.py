@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload
@@ -58,6 +59,15 @@ def create_payment(
     db: Session = Depends(get_db),
 ):
 
+    if data.client_request_id:
+        existing_payment = db.query(Payment).filter(
+            Payment.client_request_id == data.client_request_id,
+        ).first()
+        if existing_payment is not None:
+            if existing_payment.invoice_id != invoice_id:
+                raise HTTPException(status_code=409, detail="This payment request was already used for another invoice.")
+            return existing_payment
+
     invoice = (
         db.query(Invoice)
         .filter(Invoice.id == invoice_id, Invoice.source_module == "RESTAURANT")
@@ -73,21 +83,42 @@ def create_payment(
             status_code=400, detail="This invoice has already been paid."
         )
 
-    existing_payment = (
-        db.query(Payment).filter(Payment.invoice_id == invoice_id).first()
-    )
-
-    if existing_payment:
+    existing_pending = db.query(Payment.id).filter(
+        Payment.invoice_id == invoice_id,
+        Payment.status == PaymentStatus.PENDING,
+    ).first()
+    if existing_pending:
         raise HTTPException(
-            status_code=409, detail="A payment record already exists for this invoice."
+            status_code=409, detail="Settle or cancel the pending payment before creating another payment."
         )
 
+    paid_so_far = sum(
+        (p.amount for p in invoice.payments if p.status == PaymentStatus.PAID),
+        Decimal("0.00"),
+    )
+    outstanding = max(Decimal("0.00"), invoice.total_amount - paid_so_far)
+    if outstanding <= Decimal("0.00"):
+        raise HTTPException(status_code=400, detail="This invoice has already been paid.")
+    amount = data.amount if data.amount is not None else outstanding
+    if amount > outstanding:
+        raise HTTPException(status_code=400, detail="Payment amount cannot exceed the outstanding invoice balance.")
+
+    paid_at = get_kolkata_now()
     payment = Payment(
         invoice_id=invoice.id,
         payment_method=data.payment_method,
-        amount=invoice.total_amount,
-        status=PaymentStatus.PENDING,
+        amount=amount,
+        status=PaymentStatus.PAID,
+        paid_at=paid_at,
         reference_number=data.reference_number,
+        client_request_id=data.client_request_id,
+    )
+    invoice.paid_amount = min(invoice.total_amount, paid_so_far + amount)
+    invoice.balance_due = max(Decimal("0.00"), invoice.total_amount - invoice.paid_amount)
+    invoice.payment_status = (
+        PaymentStatus.PAID
+        if invoice.balance_due == Decimal("0.00")
+        else PaymentStatus.PARTIALLY_PAID
     )
 
     try:
@@ -179,7 +210,20 @@ def update_payment_status(
 
     payment.paid_at = get_kolkata_now()
 
-    payment.invoice.payment_status = PaymentStatus.PAID
+    db.flush()
+    paid_total = sum(
+        (p.amount for p in payment.invoice.payments if p.status == PaymentStatus.PAID),
+        Decimal("0.00"),
+    )
+    payment.invoice.paid_amount = min(paid_total, payment.invoice.total_amount)
+    payment.invoice.balance_due = max(
+        Decimal("0.00"), payment.invoice.total_amount - payment.invoice.paid_amount
+    )
+    payment.invoice.payment_status = (
+        PaymentStatus.PAID
+        if payment.invoice.balance_due == Decimal("0.00")
+        else PaymentStatus.PARTIALLY_PAID
+    )
 
     try:
 

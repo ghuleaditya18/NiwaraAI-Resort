@@ -328,6 +328,7 @@ class ActivityBooking(ActTimestampMixin, Base):
 
     # Relationships
     activity: Mapped[Activity] = relationship(back_populates="bookings")
+    customer = relationship("Customer")
     session: Mapped[ActivitySession | None] = relationship(back_populates="bookings")
     resource: Mapped[ActivityResource | None] = relationship(back_populates="bookings")
     participants: Mapped[list[ActivityParticipant]] = relationship(

@@ -1,9 +1,11 @@
+import csv
+import io
 import re
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
@@ -108,7 +110,7 @@ class UnitInput(BaseModel):
 class VillaSettingsUpdate(BaseModel):
     default_check_in_time: str = Field(min_length=4, max_length=5)
     default_check_out_time: str = Field(min_length=4, max_length=5)
-    late_checkout_grace_minutes: int = Field(ge=0, le=720)
+    late_checkout_grace_minutes: int = Field(ge=30, le=60)
     default_late_checkout_fee: Decimal | None = Field(default=None, ge=0, max_digits=12, decimal_places=2)
 
     @field_validator("default_check_in_time", "default_check_out_time")
@@ -186,7 +188,6 @@ class GuestInput(BaseModel):
     country: str | None = Field(default="India", max_length=100)
     notes: str | None = Field(default=None, max_length=1000)
     preferences: str | None = Field(default=None, max_length=1000)
-    is_active: bool = True
 
     @field_validator("full_name")
     @classmethod
@@ -217,7 +218,6 @@ class GuestUpdate(BaseModel):
     country: str | None = Field(default=None, max_length=100)
     notes: str | None = Field(default=None, max_length=1000)
     preferences: str | None = Field(default=None, max_length=1000)
-    is_active: bool | None = None
 
     @field_validator("full_name")
     @classmethod
@@ -552,11 +552,121 @@ def villas_reports(
         "unit_performance": sorted(unit_stats.values(), key=lambda x: (-x["nights_sold"], x["unit_name"])),
         "guest_summary": {
             "total_guests": len(guests),
-            "active_guests": sum(1 for g in guests if g.is_active),
             "repeat_guests": repeat_guests,
-            "top_guests": guest_rows[:10],
+            "top_guests": guest_rows,
         },
     }
+
+
+@router.get("/reports/export")
+def export_villas_report_csv(
+    report_type: str = Query(default="stays"),
+    start_date: date | None = None,
+    end_date: date | None = None,
+    db: Session = Depends(get_db),
+):
+    rtype = (report_type or "stays").strip().lower()
+    valid_types = {"summary", "stays", "unit_performance", "top_guests", "services"}
+    if rtype not in valid_types:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported report_type '{report_type}'. Expected one of: {', '.join(sorted(valid_types))}.",
+        )
+
+    report = villas_reports(start_date=start_date, end_date=end_date, db=db)
+    today = get_kolkata_today()
+    period_start = start_date or (today - timedelta(days=30))
+    period_end = end_date or (today + timedelta(days=30))
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+
+    if rtype == "summary":
+        summary = report["summary"]
+        writer.writerow(["Section", "Metric", "Value"])
+        writer.writerow(["Period", "Start Date", report["period"]["start_date"]])
+        writer.writerow(["Period", "End Date", report["period"]["end_date"]])
+        for key, val in summary.items():
+            writer.writerow(["KPI", key.replace("_", " ").title(), val])
+        for st, count in (report.get("status_breakdown") or {}).items():
+            writer.writerow(["Status Breakdown", st, count])
+    elif rtype == "unit_performance":
+        writer.writerow(["Unit Name", "Villa", "Stays", "Nights Sold", "Accommodation Revenue (INR)"])
+        for row in report.get("unit_performance") or []:
+            writer.writerow([
+                row["unit_name"],
+                row["villa_name"],
+                row["stays"],
+                row["nights_sold"],
+                row["accommodation_revenue"],
+            ])
+    elif rtype == "top_guests":
+        writer.writerow(["Guest Reference", "Guest Name", "Phone", "Stays", "Total Spending (INR)"])
+        for row in (report.get("guest_summary") or {}).get("top_guests") or []:
+            writer.writerow([
+                row["guest_reference"],
+                row["full_name"],
+                row.get("phone") or "",
+                row["stays"],
+                row["total_spending"],
+            ])
+    elif rtype == "services":
+        all_bookings = db.query(StayBooking).all()
+        if start_date or end_date:
+            matching_ids = {b.id for b in all_bookings if b.check_in <= period_end and b.check_out >= period_start}
+        else:
+            matching_ids = {b.id for b in all_bookings}
+        reqs = (
+            db.query(ServiceRequest)
+            .filter(ServiceRequest.booking_id.in_(matching_ids))
+            .order_by(ServiceRequest.id.desc())
+            .all()
+            if matching_ids
+            else []
+        )
+        writer.writerow(["Booking #", "Guest", "Unit", "Service", "Assigned Staff", "Quantity", "Unit Price (INR)", "Line Total (INR)", "Status"])
+        for r in reqs:
+            line_total = money(Decimal(str(r.unit_price or 0)) * Decimal(int(r.quantity or 0)))
+            writer.writerow([
+                r.booking.booking_number if r.booking else "",
+                r.booking.guest.full_name if (r.booking and r.booking.guest) else "",
+                r.booking.unit.name if (r.booking and r.booking.unit) else "",
+                r.service.name if r.service else "",
+                r.staff.user.full_name if (r.staff and r.staff.user) else (r.staff.employee_code if r.staff else "Unassigned"),
+                r.quantity,
+                money(r.unit_price),
+                line_total,
+                r.status,
+            ])
+    else:
+        # stays
+        all_bookings = db.query(StayBooking).order_by(StayBooking.check_in.desc(), StayBooking.id.desc()).all()
+        if start_date or end_date:
+            bookings = [b for b in all_bookings if b.check_in <= period_end and b.check_out >= period_start]
+        else:
+            bookings = all_bookings
+        writer.writerow(["Booking #", "Guest Name", "Phone", "Villa", "Unit", "Check-In", "Check-Out", "Nights", "Status", "Total Amount (INR)"])
+        for b in bookings:
+            nights = max(1, (b.check_out - b.check_in).days)
+            writer.writerow([
+                b.booking_number,
+                b.guest.full_name if b.guest else "",
+                b.guest.phone if b.guest else "",
+                b.unit.villa.name if (b.unit and b.unit.villa) else "",
+                b.unit.name if b.unit else "",
+                b.check_in.isoformat() if b.check_in else "",
+                b.check_out.isoformat() if b.check_out else "",
+                nights,
+                b.status,
+                money(b.total_amount),
+            ])
+
+    buf.seek(0)
+    return StreamingResponse(
+        iter([buf.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=villas-{rtype}-report.csv"},
+    )
 
 
 @router.get("/villas")
@@ -1079,8 +1189,6 @@ def create_booking(data: BookingInput, db: Session = Depends(get_db), user=Depen
             guest = db.get(VillaGuest, selected_guest_id)
             if not guest:
                 raise HTTPException(404, "Guest not found.")
-            if not guest.is_active:
-                raise HTTPException(409, "Selected guest profile is inactive.")
         else:
             _ensure_unique_guest_contact(
                 db,
@@ -1162,8 +1270,6 @@ def update_booking(booking_id: int, data: BookingUpdate, db: Session = Depends(g
             guest = db.get(VillaGuest, requested_guest_id)
             if not guest:
                 raise HTTPException(404, "Guest not found.")
-            if requested_guest_id != row.guest_id and not guest.is_active:
-                raise HTTPException(409, "Selected guest profile is inactive.")
             row.guest_id = guest.id
         elif row.customer_id is None:
             raise HTTPException(404, "Guest not found.")
@@ -1198,6 +1304,15 @@ def get_booking_checkout_summary(booking_id: int, db: Session = Depends(get_db))
     booking = db.get(StayBooking, booking_id)
     if not booking:
         raise HTTPException(404, "Booking not found.")
+    preview = build_checkout_summary(db, booking)
+    sync_villa_invoice(
+        db,
+        booking,
+        finalize=False,
+        late_checkout_fee=preview["late_checkout_fee"],
+        early_checkout_nights=preview["early_checkout_nights"],
+    )
+    db.commit()
     return build_checkout_summary(db, booking)
 
 
@@ -1331,7 +1446,6 @@ def _guest_summary_view(guest: VillaGuest, db: Session) -> dict:
                 service_spending += money(money(req.unit_price) * req.quantity)
 
     net_spending = max(Decimal("0.00"), money(total_paid - total_refunded))
-    last_stay = valid_stays[0] if valid_stays else (bookings[0] if bookings else None)
     return {
         **as_dict(guest),
         "total_bookings": len(bookings),
@@ -1339,10 +1453,6 @@ def _guest_summary_view(guest: VillaGuest, db: Session) -> dict:
         "completed_stays": len(completed_stays),
         "active_stays": len(active_stays),
         "cancelled_stays": len(cancelled_stays),
-        "last_stay_date": last_stay.check_in.isoformat() if last_stay else None,
-        "last_stay_checkout": last_stay.check_out.isoformat() if last_stay else None,
-        "last_stay_number": last_stay.booking_number if last_stay else None,
-        "last_stay_unit": last_stay.unit.name if last_stay and last_stay.unit else None,
         "total_billed": money(total_billed),
         "total_paid": money(total_paid),
         "total_refunded": money(total_refunded),
@@ -1356,15 +1466,10 @@ def _guest_summary_view(guest: VillaGuest, db: Session) -> dict:
 def list_guests(
     db: Session = Depends(get_db),
     search: str = "",
-    status: str | None = None,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=12, ge=1, le=100),
 ):
     q = db.query(VillaGuest)
-    if status == "active":
-        q = q.filter(VillaGuest.is_active.is_(True))
-    elif status == "inactive":
-        q = q.filter(VillaGuest.is_active.is_(False))
 
     if search and search.strip():
         pattern = f"%{search.strip()}%"
@@ -1397,7 +1502,6 @@ def list_guests(
         .having(func.count(StayBooking.id) > 1)
         .count()
     )
-    active_guests = sum(1 for g in all_guests if g.is_active)
     outstanding_total = sum(
         (compute_invoice_financials(db, inv)["balance_due"] for inv in db.query(VillaInvoice).all()),
         Decimal("0.00"),
@@ -1411,7 +1515,6 @@ def list_guests(
         "total_pages": total_pages,
         "summary": {
             "total_guests": len(all_guests),
-            "active_guests": active_guests,
             "repeat_guests": repeat_guests,
             "outstanding_balance_total": money(outstanding_total),
         },
@@ -1617,6 +1720,19 @@ def add_service_request(booking_id: int, data: RequestInput, db: Session = Depen
         raise HTTPException(404, "Booking or service not found.")
     if booking.status != StayStatus.CHECKED_IN.value:
         raise HTTPException(409, "Services can be requested during an active stay.")
+    policy = resolve_stay_policy(db, booking.unit)
+    stay_schedule = compute_booking_schedule(booking, policy)
+    now_ist = to_kolkata_aware(get_kolkata_now())
+    if now_ist >= stay_schedule["scheduled_check_out_at"]:
+        raise HTTPException(409, "Guest services can only be requested before the stay's scheduled checkout time.")
+    if data.scheduled_for is not None:
+        service_time = to_kolkata_aware(data.scheduled_for)
+        if service_time < stay_schedule["scheduled_check_in_at"]:
+            raise HTTPException(422, "Service time cannot be before the guest's scheduled check-in.")
+        if service_time >= stay_schedule["scheduled_check_out_at"]:
+            raise HTTPException(422, "Service time must be before the guest's scheduled checkout.")
+        if service_time < now_ist:
+            raise HTTPException(422, "Service time cannot be in the past.")
     if booking.invoice and booking.invoice.is_finalized:
         raise HTTPException(409, "Cannot add services after invoice finalization.")
     if not service.is_active:
@@ -2060,6 +2176,9 @@ def payment_history_view(db: Session, invoice: VillaInvoice):
 def invoice_view(db: Session, invoice: VillaInvoice):
     fin = compute_invoice_financials(db, invoice)
     booking = invoice.booking
+    has_early_checkout_credit = any(
+        item.item_type == "EARLY_CHECKOUT_CREDIT" for item in invoice.items
+    )
     policy = resolve_stay_policy(db, booking.unit)
     late_checkout_fee_total = money(
         sum((money(it.total_amount) for it in invoice.items if it.item_type == "LATE_CHECKOUT"), Decimal("0.00"))
@@ -2091,6 +2210,15 @@ def invoice_view(db: Session, invoice: VillaInvoice):
         "refunded_amount": fin["refunded_amount"],
         "paid_amount": fin["paid_amount"],
         "balance_due": fin["balance_due"],
+        "early_checkout_refund_due": (
+            max(Decimal("0.00"), money(fin["paid_amount"] - money(invoice.total_amount)))
+            if (
+                has_early_checkout_credit
+                and invoice.is_finalized
+                and booking.status == StayStatus.CHECKED_OUT.value
+            )
+            else Decimal("0.00")
+        ),
         "items": [as_dict(it) for it in invoice.items],
         "payments": [payment_view(p, db) for p in invoice.payments],
         "reversals": [reversal_view(r) for r in invoice.reversals],

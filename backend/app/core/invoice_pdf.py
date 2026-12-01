@@ -49,10 +49,12 @@ def format_amount(value):
 
 
 def generate_invoice_pdf(invoice):
-
     order = invoice.order
-    customer = order.customer
-    table = order.table
+    session = invoice.dining_session
+    customer = order.customer if order else (session.customer if session else invoice.customer)
+    table = order.table if order else (session.table if session else None)
+    reference_label = "Order Number" if order else "Dining Session"
+    reference_value = order.order_number if order else (session.session_reference if session else "N/A")
 
     filename = f"invoice-{invoice.id}-{invoice.invoice_number}.pdf"
 
@@ -156,7 +158,7 @@ def generate_invoice_pdf(invoice):
                 normal_style,
             ),
             Paragraph(
-                f"<b>Order Number:</b><br/>" f"{escape(order.order_number)}",
+                f"<b>{reference_label}:</b><br/>" f"{escape(reference_value)}",
                 normal_style,
             ),
         ],
@@ -166,7 +168,7 @@ def generate_invoice_pdf(invoice):
                 normal_style,
             ),
             Paragraph(
-                f"<b>Table:</b><br/>" f"Table {escape(str(table.table_number))}",
+                f"<b>Table:</b><br/>" f"{('Table ' + escape(str(table.table_number))) if table else 'N/A'}",
                 normal_style,
             ),
         ],
@@ -201,15 +203,14 @@ def generate_invoice_pdf(invoice):
 
     story.append(Paragraph("BILL TO", heading_style))
 
-    customer_lines = [
-        f"<b>{escape(customer.full_name)}</b>",
-        f"Phone: {escape(customer.phone)}",
-    ]
+    customer_lines = [f"<b>{escape(customer.full_name if customer else 'Guest')}</b>"]
+    if customer and customer.phone:
+        customer_lines.append(f"Phone: {escape(customer.phone)}")
 
-    if customer.email:
+    if customer and customer.email:
         customer_lines.append(f"Email: {escape(customer.email)}")
 
-    if customer.address:
+    if customer and customer.address:
         customer_lines.append(f"Address: {escape(customer.address)}")
 
     for line in customer_lines:
@@ -232,12 +233,22 @@ def generate_invoice_pdf(invoice):
         ]
     ]
 
-    for item in order.items:
+    invoice_items = (
+        invoice.line_items
+        if invoice.dining_session_id
+        else (order.items if order else [])
+    )
+
+    for item in invoice_items:
 
         item_rows.append(
             [
                 Paragraph(
-                    escape(item.item_name),
+                    escape(
+                        f"{item.order_number} · {item.item_name}"
+                        if invoice.dining_session_id
+                        else item.item_name
+                    ),
                     normal_style,
                 ),
                 str(item.quantity),

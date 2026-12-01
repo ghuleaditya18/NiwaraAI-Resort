@@ -83,7 +83,16 @@ class OrderEnhancementsTestCase(IsolatedTestCase):
         self.assertEqual(conf_res.status_code, 200)
         self.assertEqual(conf_res.json()["status"], "Confirmed")
 
-        # 3. Confirmed -> Ready (triggers BOM deduction in isolated test DB)
+        # 3. Confirmed -> Preparing
+        preparing_res = self.client.patch(
+            f"/api/orders/{order_id}/status",
+            json={"status": "Preparing"},
+            headers=self.headers,
+        )
+        self.assertEqual(preparing_res.status_code, 200)
+        self.assertEqual(preparing_res.json()["status"], "Preparing")
+
+        # 4. Preparing -> Ready (triggers BOM deduction in isolated test DB)
         ready_res = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Ready"},
@@ -92,7 +101,7 @@ class OrderEnhancementsTestCase(IsolatedTestCase):
         self.assertEqual(ready_res.status_code, 200)
         self.assertEqual(ready_res.json()["status"], "Ready")
 
-        # 4. Ready -> Served
+        # 5. Ready -> Served
         served_res = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Served"},
@@ -101,45 +110,67 @@ class OrderEnhancementsTestCase(IsolatedTestCase):
         self.assertEqual(served_res.status_code, 200)
         self.assertEqual(served_res.json()["status"], "Served")
 
-        # 5. Collect partial payment directly from Order Details
+        # Orders now belong to a dining session, so payment is collected from
+        # its consolidated bill rather than the legacy per-order endpoint.
         order_details = served_res.json()
-        total_amt = Decimal(str(order_details["total_amount"]))
+        session_id = order_details["dining_session_id"]
+        bill_res = self.client.post(
+            f"/api/dining-sessions/{session_id}/bill",
+            json={"gst_rate": "8.00"},
+            headers=self.headers,
+        )
+        self.assertEqual(bill_res.status_code, 200, bill_res.text)
+        total_amt = Decimal(str(bill_res.json()["session"]["invoice_total"]))
         self.assertTrue(total_amt > 0)
 
         partial_amt = (total_amt / Decimal("2")).quantize(Decimal("0.01"))
+        request_key = f"order-payment-{order_id}"
         part_pay_res = self.client.post(
-            f"/api/orders/{order_id}/payments",
-            json={"payment_method": "Cash", "amount": float(partial_amt), "reference_number": "CSH-PART-01"},
+            f"/api/dining-sessions/{session_id}/payments",
+            json={"payment_method": "Cash", "amount": float(partial_amt), "reference_number": "CSH-PART-01", "client_request_id": request_key},
             headers=self.headers,
         )
-        self.assertEqual(part_pay_res.status_code, 200)
+        self.assertEqual(part_pay_res.status_code, 200, part_pay_res.text)
         part_data = part_pay_res.json()
-        self.assertEqual(part_data["status"], "Served")  # Remains Served
-        self.assertEqual(part_data["payment_status"], "Partially Paid")
-        self.assertTrue(Decimal(str(part_data["outstanding_balance"])) > 0)
+        self.assertEqual(part_data["session"]["status"], "Bill Requested")
+        self.assertEqual(part_data["session"]["payment_status"], "Partially Paid")
+        remaining_balance = Decimal(str(part_data["session"]["invoice_balance_due"]))
+        self.assertGreater(remaining_balance, Decimal("0.00"))
 
-        # 6. Reject overpayment
-        remaining_balance = float(part_data["outstanding_balance"])
+        retry_res = self.client.post(
+            f"/api/dining-sessions/{session_id}/payments",
+            json={"payment_method": "Cash", "amount": float(partial_amt), "reference_number": "CSH-PART-01", "client_request_id": request_key},
+            headers=self.headers,
+        )
+        self.assertEqual(retry_res.status_code, 200)
+        self.assertEqual(retry_res.json()["payment"]["id"], part_data["payment"]["id"])
+        self.assertEqual(
+            self.db.query(Payment).filter_by(client_request_id=request_key).count(),
+            1,
+        )
+
+        # 7. Reject overpayment
         overpay_res = self.client.post(
-            f"/api/orders/{order_id}/payments",
-            json={"payment_method": "UPI", "amount": remaining_balance + 100.0},
+            f"/api/dining-sessions/{session_id}/payments",
+            json={"payment_method": "UPI", "amount": float(remaining_balance + 100), "client_request_id": f"overpay-{order_id}"},
             headers=self.headers,
         )
         self.assertEqual(overpay_res.status_code, 400)
         self.assertIn("cannot exceed", overpay_res.json()["detail"].lower())
 
-        # 7. Collect remaining balance -> auto-completes order
+        # 8. Collect remaining balance -> auto-completes order
         full_pay_res = self.client.post(
-            f"/api/orders/{order_id}/payments",
-            json={"payment_method": "UPI", "amount": remaining_balance, "reference_number": "UPI-SETTLE-01"},
+            f"/api/dining-sessions/{session_id}/payments",
+            json={"payment_method": "UPI", "amount": float(remaining_balance), "reference_number": "UPI-SETTLE-01", "client_request_id": f"settle-{order_id}"},
             headers=self.headers,
         )
         self.assertEqual(full_pay_res.status_code, 200)
-        full_data = full_pay_res.json()
-        self.assertEqual(full_data["status"], "Completed")  # Completed!
-        self.assertEqual(full_data["payment_status"], "Paid")
-        self.assertEqual(float(full_data["outstanding_balance"]), 0.0)
-        self.assertIsNotNone(full_data["invoice_id"])
+        final_session = full_pay_res.json()["session"]
+        self.assertEqual(final_session["status"], "Closed")
+        self.assertEqual(final_session["payment_status"], "Paid")
+        self.assertEqual(float(final_session["invoice_balance_due"]), 0.0)
+        self.db.expire_all()
+        self.assertEqual(self.db.get(Order, order_id).status, OrderStatus.COMPLETED)
 
     def test_02_pagination_and_filters(self):
         # Test pagination response format

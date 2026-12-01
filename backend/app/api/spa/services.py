@@ -93,6 +93,12 @@ def update_category(
                 detail=f"Another category with name '{name}' already exists."
             )
         cat.name = name
+        # Keep the legacy/searchable specialization text aligned with the
+        # category associations displayed by the staff directory.
+        for therapist in cat.therapists:
+            therapist.specialization = "; ".join(
+                sorted(category.name for category in therapist.service_categories)
+            ) or None
 
     if payload.description is not None:
         cat.description = payload.description.strip() if payload.description else None

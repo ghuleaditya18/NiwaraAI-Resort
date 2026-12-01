@@ -34,6 +34,12 @@ class OrderCreate(BaseModel):
 
     table_id: int = Field(gt=0)
 
+    dining_session_id: int | None = Field(default=None, gt=0)
+
+    guest_count: int = Field(default=1, ge=1)
+
+    client_request_id: str | None = Field(default=None, min_length=8, max_length=64)
+
     items: list[OrderItemCreate] = Field(min_length=1)
 
     special_instructions: str | None = None
@@ -232,6 +238,10 @@ class OrderResponse(BaseModel):
 
     archive_reason: str | None = None
 
+    dining_session_id: int | None = None
+
+    dining_session_reference: str | None = None
+
 
 # ==========================================
 # 9. ORDER PAYMENT & BULK ARCHIVE SCHEMAS
@@ -245,6 +255,8 @@ class OrderPaymentCreate(BaseModel):
     amount: Decimal = Field(gt=0)
 
     reference_number: str | None = None
+
+    client_request_id: str | None = Field(default=None, min_length=8, max_length=64)
 
 
 class BulkArchiveRequest(BaseModel):

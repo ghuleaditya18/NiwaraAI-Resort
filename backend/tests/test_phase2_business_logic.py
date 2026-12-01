@@ -232,16 +232,24 @@ class Phase2BusinessLogicTestCase(IsolatedTestCase):
         self.assertEqual(res.status_code, 201)
         order_data = res.json()
         order_id = order_data["id"]
+        session_id = order_data["dining_session_id"]
         self.created_order_ids.append(order_id)
         self.assertEqual(order_data["status"], "Pending")
 
-        # Step 2: Try to create invoice while in Pending -> Should fail with 400
+        # Dining orders use a consolidated session bill, available only after
+        # all current orders have been served.
         inv_payload = {"order_id": order_id, "gst_rate": "5.00"}
-        res_inv_fail = self.client.post("/api/invoices/", json=inv_payload, headers=self.headers)
-        self.assertEqual(res_inv_fail.status_code, 400)
-        self.assertIn("served orders", res_inv_fail.json()["detail"].lower())
+        res_inv_fail = self.client.post(f"/api/dining-sessions/{session_id}/bill", json={"gst_rate": "5.00"}, headers=self.headers)
+        self.assertEqual(res_inv_fail.status_code, 409, res_inv_fail.text)
 
-        # Step 3: Transition Ordered (Pending) -> In Progress (Preparing)
+        # Step 3: Follow the required Pending -> Confirmed -> Preparing flow.
+        res_confirm = self.client.patch(
+            f"/api/orders/{order_id}/status",
+            json={"status": "Confirmed", "note": "Order confirmed"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_confirm.status_code, 200, res_confirm.text)
+
         res_prep = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Preparing", "note": "Kitchen started cooking"},
@@ -251,8 +259,15 @@ class Phase2BusinessLogicTestCase(IsolatedTestCase):
         self.assertEqual(res_prep.json()["status"], "Preparing")
 
         # Try invoice while Preparing -> Should fail
-        res_inv_fail2 = self.client.post("/api/invoices/", json=inv_payload, headers=self.headers)
-        self.assertEqual(res_inv_fail2.status_code, 400)
+        res_inv_fail2 = self.client.post(f"/api/dining-sessions/{session_id}/bill", json={"gst_rate": "5.00"}, headers=self.headers)
+        self.assertEqual(res_inv_fail2.status_code, 409)
+
+        res_ready = self.client.patch(
+            f"/api/orders/{order_id}/status",
+            json={"status": "Ready", "note": "Order ready for pickup"},
+            headers=self.headers,
+        )
+        self.assertEqual(res_ready.status_code, 200, res_ready.text)
 
         # Step 4: Transition to Served
         res_served = self.client.patch(
@@ -263,26 +278,27 @@ class Phase2BusinessLogicTestCase(IsolatedTestCase):
         self.assertEqual(res_served.status_code, 200)
         self.assertEqual(res_served.json()["status"], "Served")
 
-        # Step 5: Try to complete order without invoice -> Should fail with 400
+        # The order cannot be completed until the consolidated bill is paid.
         res_complete_fail = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Completed"},
             headers=self.headers,
         )
-        self.assertEqual(res_complete_fail.status_code, 400)
-        self.assertIn("invoice", res_complete_fail.json()["detail"].lower())
+        self.assertEqual(res_complete_fail.status_code, 409)
+        self.assertIn("consolidated bill", res_complete_fail.json()["detail"].lower())
 
-        # Step 6: Create invoice now that order is Served -> Should succeed
-        res_inv = self.client.post("/api/invoices/", json=inv_payload, headers=self.headers)
-        self.assertEqual(res_inv.status_code, 201)
+        # Step 6: Create the consolidated bill now that the order is Served.
+        res_inv = self.client.post(f"/api/dining-sessions/{session_id}/bill", json={"gst_rate": "5.00"}, headers=self.headers)
+        self.assertEqual(res_inv.status_code, 200, res_inv.text)
         inv_data = res_inv.json()
-        invoice_id = inv_data["id"]
+        invoice_id = inv_data["invoice_id"]
         self.created_invoice_ids.append(invoice_id)
-        self.assertEqual(inv_data["payment_status"], "Pending")
+        self.assertEqual(inv_data["session"]["payment_status"], "Pending")
 
-        # Step 7: Duplicate invoice attempt -> Should fail with 409
-        res_inv_dup = self.client.post("/api/invoices/", json=inv_payload, headers=self.headers)
-        self.assertEqual(res_inv_dup.status_code, 409)
+        # Step 7: Re-requesting the bill returns the existing invoice.
+        res_inv_dup = self.client.post(f"/api/dining-sessions/{session_id}/bill", json={"gst_rate": "5.00"}, headers=self.headers)
+        self.assertEqual(res_inv_dup.status_code, 200)
+        self.assertTrue(res_inv_dup.json()["already_created"])
 
         # Step 8: Try to complete order while invoice is Pending -> Should fail with 400
         res_complete_fail2 = self.client.patch(
@@ -290,41 +306,25 @@ class Phase2BusinessLogicTestCase(IsolatedTestCase):
             json={"status": "Completed"},
             headers=self.headers,
         )
-        self.assertEqual(res_complete_fail2.status_code, 400)
+        self.assertEqual(res_complete_fail2.status_code, 409)
         self.assertIn("paid", res_complete_fail2.json()["detail"].lower())
 
         # Step 9: Record payment and mark Paid
         payment_payload = {
             "payment_method": "UPI",
+            "amount": float(inv_data["session"]["invoice_total"]),
             "reference_number": "UPI-TEST-12345",
+            "client_request_id": f"phase2-session-{session_id}",
         }
         res_pay = self.client.post(
-            f"/api/payments/invoice/{invoice_id}",
+            f"/api/dining-sessions/{session_id}/payments",
             json=payment_payload,
             headers=self.headers,
         )
-        self.assertEqual(res_pay.status_code, 201)
-        payment_id = res_pay.json()["id"]
-        self.created_payment_ids.append(payment_id)
-
-        # Update payment status to Paid
-        res_pay_status = self.client.patch(
-            f"/api/payments/{payment_id}/status",
-            json={"status": "Paid"},
-            headers=self.headers,
-        )
-        self.assertEqual(res_pay_status.status_code, 200)
-        self.assertEqual(res_pay_status.json()["status"], "Paid")
-        self.assertIsNotNone(res_pay_status.json()["paid_at"])
-
-        # Step 10: Now complete the order -> Should succeed!
-        res_complete = self.client.patch(
-            f"/api/orders/{order_id}/status",
-            json={"status": "Completed", "note": "Final settlement done"},
-            headers=self.headers,
-        )
-        self.assertEqual(res_complete.status_code, 200)
-        self.assertEqual(res_complete.json()["status"], "Completed")
+        self.assertEqual(res_pay.status_code, 200, res_pay.text)
+        self.assertEqual(res_pay.json()["session"]["payment_status"], "Paid")
+        self.assertEqual(res_pay.json()["session"]["status"], "Closed")
+        self.assertEqual(self.db.get(Order, order_id).status, OrderStatus.COMPLETED)
 
     # =========================================================================
     # 4. CUSTOMER MANDATORY EMAIL VALIDATION

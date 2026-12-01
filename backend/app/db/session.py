@@ -20,15 +20,14 @@ def _is_test_environment() -> bool:
 
 
 def _assert_operational_safety(target_engine) -> None:
-    """Blocks any test code from connecting to the operational database."""
+    """Blocks the application database session from use during automated tests."""
     if _is_test_environment():
         db_name = (target_engine.url.database or "").strip()
-        if db_name in OPERATIONAL_DB_NAMES:
-            raise RuntimeError(
-                f"CRITICAL SAFETY GUARD TRIGGERED: Direct call to operational database '{db_name}' "
-                f"in test mode is prohibited! Automated tests must connect to the isolated "
-                f"test database 'dineflow_test_db' or use TestingSessionLocal."
-            )
+        target = db_name if db_name in OPERATIONAL_DB_NAMES else "the application database"
+        raise RuntimeError(
+            f"CRITICAL SAFETY GUARD TRIGGERED: Direct call to {target} in test mode is prohibited! "
+            "Automated tests must use their isolated test database session."
+        )
 
 
 engine = create_engine(

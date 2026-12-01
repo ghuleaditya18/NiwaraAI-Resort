@@ -85,7 +85,7 @@ def get_dashboard_summary(
     )
 
     # Permanent catalog counts (unaffected by date filter)
-    total_customers = db.query(func.count(Customer.id)).scalar() or 0
+    total_customers = db.query(func.count(Customer.id)).filter(Customer.is_deleted.is_(False)).scalar() or 0
     total_staff = db.query(func.count(Staff.id)).scalar() or 0
     total_menu_items = db.query(func.count(MenuItem.id)).scalar() or 0
 

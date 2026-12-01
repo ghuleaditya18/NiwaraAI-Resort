@@ -4,7 +4,7 @@ Test Configuration & Operational Database Protection Guard.
 Ensures no automated test can ever connect to or modify the operational database.
 """
 import os
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import sessionmaker
 
@@ -64,8 +64,20 @@ verify_test_database_safety(TEST_DATABASE_URL)
 
 test_engine = create_engine(
     TEST_DATABASE_URL,
-    pool_pre_ping=True
+    pool_pre_ping=True,
+    connect_args={"check_same_thread": False} if TEST_DATABASE_URL.lower().startswith("sqlite") else {},
 )
+
+if TEST_DATABASE_URL.lower().startswith("sqlite"):
+    @event.listens_for(test_engine, "connect")
+    def _enable_explicit_sqlite_transactions(dbapi_connection, _connection_record):
+        # SQLite defers BEGIN by default, which can let released SAVEPOINTs
+        # escape the outer rollback used by API integration tests.
+        dbapi_connection.isolation_level = None
+
+    @event.listens_for(test_engine, "begin")
+    def _begin_sqlite_transaction(connection):
+        connection.exec_driver_sql("BEGIN")
 
 TestingSessionLocal = sessionmaker(
     autocommit=False,

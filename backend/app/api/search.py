@@ -19,6 +19,7 @@ from app.models import (
     SpaBooking,
     SpaCustomer,
     SpaService,
+    SpaServiceCategory,
     SpaStaff,
     SpaInvoice,
     Villa,
@@ -185,6 +186,7 @@ def global_search(
                     SpaStaff.full_name.ilike(pattern),
                     SpaStaff.employee_code.ilike(pattern),
                     SpaStaff.specialization.ilike(pattern),
+                    SpaStaff.service_categories.any(SpaServiceCategory.name.ilike(pattern)),
                     SpaStaff.phone.ilike(pattern),
                 )
             )
@@ -305,7 +307,9 @@ def global_search(
                     title=vg.full_name,
                     subtitle=f"Guest · {vg.phone} · {vg.guest_reference}",
                     entity_type="customer",
-                    status="Active" if vg.is_active else "Inactive",
+                    # VillaGuest records are removed through the guest management
+                    # workflow; unlike core customers they have no active flag.
+                    status="Active",
                     route=f"/villas/guests?search={vg.full_name}",
                 )
                 for vg in villa_guests
@@ -431,6 +435,7 @@ def global_search(
         customers = (
             db.query(Customer)
             .filter(
+                Customer.is_deleted.is_(False),
                 or_(
                     Customer.full_name.ilike(pattern),
                     Customer.phone.ilike(pattern),
@@ -716,6 +721,7 @@ def global_search(
         customers = (
             db.query(Customer)
             .filter(
+                Customer.is_deleted.is_(False),
                 or_(
                     Customer.full_name.ilike(pattern),
                     Customer.phone.ilike(pattern),

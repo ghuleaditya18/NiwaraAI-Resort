@@ -7,6 +7,8 @@ from app.api.deps import require_spa_context, require_spa_context_image
 from app.models.entities import User
 from app.models.spa import (
     SpaStaff,
+    SpaServiceCategory,
+    SpaService,
     SpaStaffAvailability,
     SpaBooking,
     SpaBookingStatus,
@@ -68,6 +70,15 @@ def build_staff_response(st: SpaStaff, db: Session) -> SpaStaffResponse:
         phone=st.phone,
         email=st.email,
         specialization=st.specialization,
+        category_ids=st.category_ids,
+        specialization_categories=[
+            {
+                "id": category.id,
+                "name": category.name,
+                "services": sorted(service.name for service in category.services if service.is_available),
+            }
+            for category in sorted(st.service_categories, key=lambda item: item.name.lower())
+        ],
         is_therapist=st.is_therapist,
         is_active=st.is_active,
         image_url=st.image_url,
@@ -98,7 +109,7 @@ def list_staff(
             func.lower(SpaStaff.full_name).like(s)
             | func.lower(SpaStaff.employee_code).like(s)
             | func.lower(SpaStaff.designation).like(s)
-            | func.lower(SpaStaff.specialization).like(s)
+            | SpaStaff.service_categories.any(func.lower(SpaServiceCategory.name).like(s))
         )
 
     staff_members = query.order_by(SpaStaff.full_name.asc()).all()
@@ -120,15 +131,18 @@ def create_staff(
             detail=f"Employee code '{payload.employee_code}' already exists."
         )
 
+    category_ids = payload.category_ids or _legacy_category_ids(db, payload.specialization)
+    categories = _resolve_therapist_categories(db, category_ids, payload.is_therapist)
     staff = SpaStaff(
         employee_code=payload.employee_code.strip(),
         full_name=payload.full_name.strip(),
         designation=payload.designation.strip(),
         phone=payload.phone.strip(),
         email=payload.email.strip().lower() if payload.email else None,
-        specialization=payload.specialization.strip() if payload.specialization else None,
+        specialization="; ".join(sorted(category.name for category in categories)) or None,
         is_therapist=payload.is_therapist,
         is_active=payload.is_active,
+        service_categories=categories,
     )
     db.add(staff)
     db.flush()
@@ -148,6 +162,42 @@ def create_staff(
     db.commit()
     db.refresh(staff)
     return build_staff_response(staff, db)
+
+
+def _resolve_therapist_categories(db: Session, category_ids: list[int], is_therapist: bool):
+    ids = sorted(set(category_ids or []))
+    categories = (
+        db.query(SpaServiceCategory)
+        .filter(SpaServiceCategory.id.in_(ids), SpaServiceCategory.is_active.is_(True))
+        .all()
+        if ids
+        else []
+    )
+    if len(categories) != len(ids):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="One or more selected treatment categories are unavailable.",
+        )
+    if is_therapist and not categories:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Select at least one treatment category for a therapist.",
+        )
+    return categories
+
+
+def _legacy_category_ids(db: Session, legacy_specialization: str | None) -> list[int]:
+    tokens = [part.strip().casefold() for part in (legacy_specialization or "").split(";") if part.strip()]
+    if not tokens:
+        return []
+    categories = db.query(SpaServiceCategory).filter(SpaServiceCategory.is_active.is_(True)).all()
+    matched = {category.id for category in categories if category.name.casefold() in tokens}
+    services = db.query(SpaService).filter(SpaService.is_available.is_(True)).all()
+    for service in services:
+        service_name = service.name.casefold()
+        if any(token == service_name or token in service_name or service_name in token for token in tokens):
+            matched.add(service.category_id)
+    return sorted(matched)
 
 
 @router.get("/staff/{staff_id}", response_model=SpaStaffResponse)
@@ -199,11 +249,28 @@ def update_staff(
     if payload.email is not None:
         staff.email = payload.email.strip().lower() if payload.email else None
 
-    if payload.specialization is not None:
-        staff.specialization = payload.specialization.strip() if payload.specialization else None
-
     if payload.is_therapist is not None:
         staff.is_therapist = payload.is_therapist
+
+    if payload.category_ids is not None:
+        staff.service_categories = _resolve_therapist_categories(
+            db, payload.category_ids, staff.is_therapist
+        )
+        staff.specialization = "; ".join(
+            sorted(category.name for category in staff.service_categories)
+        ) or None
+    elif payload.specialization is not None:
+        staff.service_categories = _resolve_therapist_categories(
+            db, _legacy_category_ids(db, payload.specialization), staff.is_therapist
+        )
+        staff.specialization = "; ".join(
+            sorted(category.name for category in staff.service_categories)
+        ) or None
+    elif staff.is_therapist and not staff.service_categories:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Select at least one treatment category for a therapist.",
+        )
 
     if payload.is_active is not None:
         staff.is_active = payload.is_active

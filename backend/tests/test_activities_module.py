@@ -343,7 +343,8 @@ class TestActivitiesModule(unittest.TestCase):
         )
         self.assertEqual(oversell.status_code, 409)
 
-        # Confirm then try Complete without signed waiver -> 422
+        # Confirm, create and settle the invoice, then ensure the unsigned
+        # waiver is the remaining blocker to completion.
         self.assertEqual(
             self.client.patch(
                 f"/api/activities/bookings/{bk_id}/status",
@@ -352,6 +353,30 @@ class TestActivitiesModule(unittest.TestCase):
             ).status_code,
             200,
         )
+        unpaid_complete = self.client.patch(
+            f"/api/activities/bookings/{bk_id}/status",
+            headers=self.act_headers,
+            json={"status": "Completed"},
+        )
+        self.assertEqual(unpaid_complete.status_code, 409)
+        self.assertIn("full payment", unpaid_complete.json()["detail"].lower())
+
+        inv = self.client.post(
+            "/api/activities/invoices",
+            headers=self.act_headers,
+            json={"booking_id": bk_id, "gst_rate": "18.00"},
+        )
+        self.assertEqual(inv.status_code, 201, inv.text)
+        inv_id = inv.json()["id"]
+        total_due = inv.json()["total_amount"]
+        pay = self.client.post(
+            f"/api/activities/invoices/{inv_id}/payments",
+            headers=self.act_headers,
+            json={"amount": total_due, "payment_method": "UPI", "payment_type": "Full"},
+        )
+        self.assertEqual(pay.status_code, 201, pay.text)
+        self.assertEqual(pay.json()["invoice"]["payment_status"], "Paid")
+
         complete_fail = self.client.patch(
             f"/api/activities/bookings/{bk_id}/status",
             headers=self.act_headers,
@@ -377,22 +402,7 @@ class TestActivitiesModule(unittest.TestCase):
         )
         self.assertEqual(complete_ok.status_code, 200)
 
-        # Invoice + Payment + PDF
-        inv = self.client.post(
-            "/api/activities/invoices",
-            headers=self.act_headers,
-            json={"booking_id": bk_id, "gst_rate": "18.00"},
-        )
-        self.assertEqual(inv.status_code, 201)
-        inv_id = inv.json()["id"]
-        total_due = inv.json()["total_amount"]
-        pay = self.client.post(
-            f"/api/activities/invoices/{inv_id}/payments",
-            headers=self.act_headers,
-            json={"amount": total_due, "payment_method": "UPI", "payment_type": "Full"},
-        )
-        self.assertEqual(pay.status_code, 201)
-        self.assertEqual(pay.json()["invoice"]["payment_status"], "Paid")
+        # Download the invoice created and settled before completion.
         pdf_res = self.client.get(f"/api/activities/invoices/{inv_id}/pdf", headers=self.act_headers)
         self.assertEqual(pdf_res.status_code, 200)
         self.assertEqual(pdf_res.headers["content-type"], "application/pdf")
@@ -542,6 +552,14 @@ class TestActivitiesModule(unittest.TestCase):
         self.assertEqual(bk1.status_code, 201)
         bk1_id = bk1.json()["id"]
 
+        # Activity invoices are available only after the booking is confirmed.
+        confirm = self.client.patch(
+            f"/api/activities/bookings/{bk1_id}/status",
+            headers=self.act_headers,
+            json={"status": "Confirmed"},
+        )
+        self.assertEqual(confirm.status_code, 200, confirm.text)
+
         # Bulk update participants (roster checkboxes)
         parts = self.client.get(f"/api/activities/bookings/{bk1_id}/participants", headers=self.act_headers).json()
         p_ids = [p["id"] for p in parts]
@@ -559,7 +577,7 @@ class TestActivitiesModule(unittest.TestCase):
             headers=self.act_headers,
             json={"booking_id": bk1_id, "gst_rate": "18.00"},
         )
-        self.assertEqual(inv.status_code, 201)
+        self.assertEqual(inv.status_code, 201, inv.text)
         inv_id = inv.json()["id"]
         self.assertEqual(
             self.client.delete(f"/api/activities/invoices/{inv_id}", headers=self.act_headers).status_code,

@@ -28,18 +28,15 @@ BOOKING_TYPES = {
     "Custom Transport",
 }
 BOOKING_STATUSES = {
-    "Pending",
-    "Confirmed",
     "Assigned",
     "Driver En Route",
-    "In Progress",
+    "Picked",
     "Completed",
-    "Cancelled",
-    "No Show",
 }
 MAINTENANCE_STATUSES = {"Scheduled", "In Progress", "Completed", "Cancelled"}
 MAINTENANCE_TYPES = {
     "Routine Service",
+    "Oil Change",
     "Repair",
     "Inspection",
     "Tyre Replacement",
@@ -499,8 +496,6 @@ class TripStatusUpdate(BaseModel):
 
     @model_validator(mode="after")
     def validate_rules(self):
-        if self.status == "Cancelled" and (not self.reason or len(self.reason.strip()) < 3):
-            raise ValueError("A cancellation reason (minimum 3 characters) is required.")
         if (
             self.start_odometer_km is not None
             and self.end_odometer_km is not None

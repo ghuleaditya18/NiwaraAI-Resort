@@ -1,7 +1,9 @@
 """Business services for the Activities Management module."""
 from __future__ import annotations
 
-from datetime import datetime
+import asyncio
+import logging
+from datetime import datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -12,15 +14,156 @@ from reportlab.lib.enums import TA_CENTER, TA_RIGHT
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
+from sqlalchemy import select
 
 from app.core.branding import APP_NAME
-from app.core.date_utils import get_kolkata_now
-from app.models.activities import ActivityBooking, ActivityCategory
+from app.core.date_utils import KOLKATA_TZ, get_kolkata_now
+from app.db.session import SessionLocal
+from app.models.activities import Activity, ActivityBooking, ActivityBookingHistory, ActivityCategory, ActivitySession
 from app.models.entities import Customer, Invoice, Payment, PaymentMethod, PaymentStatus
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 ACTIVITY_INVOICE_PDF_DIR = BACKEND_ROOT / "private" / "activity-invoices"
+logger = logging.getLogger("newaraai.activities.lifecycle")
+
+
+def _booking_scheduled_end(booking: ActivityBooking) -> tuple[datetime, datetime.date]:
+    """Resolve the activity end instant from its session or reserved time slot."""
+    if booking.session:
+        scheduled_date = booking.session.session_date
+        end_time = booking.session.end_time
+        start_time = booking.session.start_time
+    elif booking.slot_date and booking.slot_end_time:
+        scheduled_date = booking.slot_date
+        end_time = booking.slot_end_time
+        start_time = booking.slot_start_time
+    else:
+        scheduled_date = booking.booking_date
+        end_time = time.max
+        start_time = None
+
+    end_at = datetime.combine(scheduled_date, end_time).replace(tzinfo=KOLKATA_TZ)
+    if start_time and end_time <= start_time:
+        end_at += timedelta(days=1)
+    return end_at, scheduled_date
+
+
+def reconcile_due_activity_bookings(db: Session, *, now: datetime | None = None) -> dict[str, int]:
+    """Expire past pending bookings and close completed previous-day bookings.
+
+    Confirmed bookings remain actionable until the activity day ends. On the next
+    local day, they are completed only when any activity waiver requirement is met.
+    """
+    current = now or get_kolkata_now()
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=KOLKATA_TZ)
+    else:
+        current = current.astimezone(KOLKATA_TZ)
+
+    bookings = db.scalars(
+        select(ActivityBooking)
+        .where(
+            ActivityBooking.business_context == "ACTIVITY",
+            ActivityBooking.is_deleted.is_(False),
+            ActivityBooking.status.in_(("Pending", "Confirmed")),
+        )
+        .options(
+            selectinload(ActivityBooking.session),
+            selectinload(ActivityBooking.activity),
+            selectinload(ActivityBooking.participants),
+        )
+        .with_for_update()
+    ).all()
+
+    cancelled = 0
+    completed = 0
+    completion_due = 0
+    for booking in bookings:
+        ends_at, scheduled_date = _booking_scheduled_end(booking)
+        if ends_at > current:
+            continue
+
+        if booking.status == "Pending":
+            previous_status = booking.status
+            booking.status = "Cancelled"
+            booking.cancellation_reason = "Automatically cancelled because the scheduled activity time passed without confirmation."
+            booking.cancelled_at = current
+            db.add(ActivityBookingHistory(
+                booking_id=booking.id,
+                action="AUTO_CANCELLED_UNCONFIRMED",
+                previous_status=previous_status,
+                new_status="Cancelled",
+                reason=booking.cancellation_reason,
+                changed_by=None,
+            ))
+            cancelled += 1
+            continue
+
+        activity = booking.activity or db.get(Activity, booking.activity_id)
+        requires_waiver = bool(activity and activity.requires_waiver)
+        waivers_complete = not requires_waiver or all(p.waiver_signed for p in booking.participants)
+        invoice = db.scalar(
+            select(Invoice).where(
+                Invoice.source_module == "ACTIVITY",
+                Invoice.source_reference_id == booking.id,
+            )
+        )
+        payment_complete = (
+            Decimal(str(booking.total_amount or 0)) <= Decimal("0.00")
+            or bool(invoice and invoice.payment_status == PaymentStatus.PAID)
+        )
+        if scheduled_date < current.date() and waivers_complete and payment_complete:
+            previous_status = booking.status
+            booking.status = "Completed"
+            db.add(ActivityBookingHistory(
+                booking_id=booking.id,
+                action="AUTO_COMPLETED_AFTER_SCHEDULE",
+                previous_status=previous_status,
+                new_status="Completed",
+            reason="Automatically completed after the scheduled activity day; payment and required waivers were complete.",
+                changed_by=None,
+            ))
+            completed += 1
+        else:
+            completion_due += 1
+
+    # Keep the session schedule status aligned with its actual end time too.
+    sessions = db.scalars(
+        select(ActivitySession)
+        .join(Activity, ActivitySession.activity_id == Activity.id)
+        .where(
+            Activity.business_context == "ACTIVITY",
+            ActivitySession.status == "In Progress",
+            ActivitySession.session_date <= current.date(),
+        )
+    ).all()
+    for session in sessions:
+        session_end = datetime.combine(session.session_date, session.end_time).replace(tzinfo=KOLKATA_TZ)
+        if session_end <= current:
+            session.status = "Completed"
+
+    if cancelled or completed or any(
+        s.status == "Completed" for s in sessions
+    ):
+        db.commit()
+    return {"cancelled": cancelled, "completed": completed, "completion_due": completion_due}
+
+
+async def activity_booking_lifecycle_worker(interval_seconds: int = 60) -> None:
+    """Keep booking and session states current and enforce end-of-day transitions."""
+    logger.info("Starting activity booking lifecycle worker (polling every %ds)", interval_seconds)
+    while True:
+        try:
+            with SessionLocal() as db:
+                reconcile_due_activity_bookings(db)
+        except Exception:
+            logger.exception("Activity booking lifecycle reconciliation failed")
+        try:
+            await asyncio.sleep(interval_seconds)
+        except asyncio.CancelledError:
+            logger.info("Activity booking lifecycle worker stopped")
+            break
 
 ACTIVITY_CATEGORY_CONFIG = [
     {"name": ActivityCategory.WATER.value, "description": "Lagoon kayaking, pool sessions, and waterfront recreation."},

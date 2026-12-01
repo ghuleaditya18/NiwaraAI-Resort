@@ -7,12 +7,14 @@ from uuid import uuid4
 
 from sqlalchemy import (
     Boolean,
+    Column,
     Date,
     DateTime,
     ForeignKey,
     Integer,
     Numeric,
     String,
+    Table,
     Text,
     Time,
     func,
@@ -88,6 +90,17 @@ class SpaServiceCategory(TimestampMixin, Base):
     services: Mapped[list[SpaService]] = relationship(
         "SpaService", back_populates="category", cascade="all, delete-orphan"
     )
+    therapists: Mapped[list[SpaStaff]] = relationship(
+        "SpaStaff", secondary="spa_staff_service_categories", back_populates="service_categories"
+    )
+
+
+spa_staff_service_categories = Table(
+    "spa_staff_service_categories",
+    Base.metadata,
+    Column("staff_id", ForeignKey("spa_staff.id", ondelete="CASCADE"), primary_key=True),
+    Column("category_id", ForeignKey("spa_service_categories.id", ondelete="CASCADE"), primary_key=True),
+)
 
 
 # ==========================================
@@ -143,15 +156,22 @@ class SpaStaff(TimestampMixin, Base):
     designation: Mapped[str] = mapped_column(String(100), nullable=False)
     phone: Mapped[str] = mapped_column(String(20), nullable=False)
     email: Mapped[str | None] = mapped_column(String(150), nullable=True)
-    specialization: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    specialization: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_url: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_therapist: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    service_categories: Mapped[list[SpaServiceCategory]] = relationship(
+        "SpaServiceCategory", secondary=spa_staff_service_categories, back_populates="therapists"
+    )
 
     availabilities: Mapped[list[SpaStaffAvailability]] = relationship(
         "SpaStaffAvailability", back_populates="staff", cascade="all, delete-orphan"
     )
     bookings: Mapped[list[SpaBooking]] = relationship("SpaBooking", back_populates="therapist")
+
+    @property
+    def category_ids(self) -> list[int]:
+        return [category.id for category in self.service_categories]
 
 
 # ==========================================
@@ -191,8 +211,10 @@ class SpaBooking(TimestampMixin, Base):
     booking_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     start_time: Mapped[time] = mapped_column(Time, nullable=False)
     end_time: Mapped[time] = mapped_column(Time, nullable=False)
+    actual_start_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="Booked", nullable=False)
     estimated_total: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
+    discount_amount: Mapped[Decimal] = mapped_column(Numeric(10, 2), default=Decimal("0.00"), nullable=False)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_by: Mapped[int | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -223,14 +245,20 @@ class SpaBookingService(Base):
     service_id: Mapped[int] = mapped_column(
         ForeignKey("spa_services.id", ondelete="RESTRICT"), nullable=False, index=True
     )
+    staff_id: Mapped[int | None] = mapped_column(
+        ForeignKey("spa_staff.id", ondelete="RESTRICT"), nullable=True, index=True
+    )
     service_name: Mapped[str] = mapped_column(String(150), nullable=False)
     unit_price: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
     duration_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
     quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     subtotal: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False)
+    start_time: Mapped[time | None] = mapped_column(Time, nullable=True)
+    end_time: Mapped[time | None] = mapped_column(Time, nullable=True)
 
     booking: Mapped[SpaBooking] = relationship("SpaBooking", back_populates="booking_services")
     service: Mapped[SpaService] = relationship("SpaService")
+    therapist: Mapped[SpaStaff | None] = relationship("SpaStaff")
 
 
 # ==========================================

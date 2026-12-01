@@ -281,7 +281,7 @@ def _serialize_booking(b: TransportBooking, db: Session, *, include_details: boo
         "additional_charges": str(money(b.additional_charges)),
         "discount_amount": str(money(b.discount_amount)),
         "total_amount": str(money(b.total_amount)),
-        "status": b.status,
+        "status": "Picked" if b.status == TransportBookingStatus.IN_PROGRESS.value else b.status,
         "cancellation_reason": b.cancellation_reason,
         "cancelled_at": b.cancelled_at,
         "notes": b.notes,
@@ -347,6 +347,15 @@ def _serialize_invoice(inv: Invoice, db: Session) -> dict:
         "pickup_location": booking.pickup_location if booking else None,
         "drop_location": booking.drop_location if booking else None,
         "pickup_date": booking.pickup_date if booking else None,
+        "pickup_time": _serialize_time(booking.pickup_time) if booking else None,
+        "estimated_end_time": _serialize_time(booking.estimated_end_time) if booking else None,
+        "estimated_distance_km": str(money(booking.estimated_distance_km)) if booking else None,
+        "estimated_duration_minutes": booking.estimated_duration_minutes if booking else None,
+        "passenger_count": booking.passenger_count if booking else None,
+        "vehicle_name": booking.vehicle.vehicle_name if booking and booking.vehicle else None,
+        "vehicle_registration": booking.vehicle.registration_number if booking and booking.vehicle else None,
+        "driver_name": booking.driver.driver_name if booking and booking.driver else None,
+        "driver_phone": booking.driver.phone if booking and booking.driver else None,
         "customer_id": inv.customer_id,
         "customer_name": customer.full_name if customer else "Guest",
         "customer_phone": customer.phone if customer else None,
@@ -1439,7 +1448,7 @@ def get_integration_references(db: Session = Depends(get_db)):
 
 @router.get("/customers")
 def list_customers(search: str | None = None, db: Session = Depends(get_db)):
-    q = db.query(Customer)
+    q = db.query(Customer).filter(Customer.is_deleted.is_(False))
     if search:
         like = f"%{search.strip()}%"
         q = q.filter(or_(Customer.full_name.ilike(like), Customer.phone.ilike(like), Customer.email.ilike(like)))
@@ -1524,7 +1533,10 @@ def list_bookings(
             )
         )
     if status_filter:
-        q = q.filter(TransportBooking.status == status_filter)
+        if status_filter == TransportBookingStatus.PICKED.value:
+            q = q.filter(TransportBooking.status.in_([TransportBookingStatus.PICKED.value, TransportBookingStatus.IN_PROGRESS.value]))
+        else:
+            q = q.filter(TransportBooking.status == status_filter)
     if booking_type:
         q = q.filter(TransportBooking.booking_type == booking_type)
     if date_from:
@@ -1574,6 +1586,22 @@ def create_booking(
     current_user: User = Depends(require_transport_context),
     db: Session = Depends(get_db),
 ):
+    package_booking = None
+    if data.package_booking_id:
+        package_booking = db.get(PackageBooking, data.package_booking_id)
+        if not package_booking or package_booking.is_deleted:
+            raise HTTPException(status_code=404, detail="Referenced package booking not found.")
+        if package_booking.status not in {"Pending", "Confirmed", "In Progress"}:
+            raise HTTPException(status_code=409, detail="Referenced package booking is not active.")
+
+    activity_booking = None
+    if data.activity_booking_id:
+        activity_booking = db.get(ActivityBooking, data.activity_booking_id)
+        if not activity_booking or activity_booking.is_deleted:
+            raise HTTPException(status_code=404, detail="Referenced activity booking not found.")
+        if activity_booking.status not in {"Pending", "Confirmed"}:
+            raise HTTPException(status_code=409, detail="Referenced activity booking is not active.")
+
     stay = (
         db.query(StayBooking)
         .options(joinedload(StayBooking.guest), joinedload(StayBooking.customer))
@@ -1584,15 +1612,34 @@ def create_booking(
     )
     if data.stay_booking_id and not stay:
         raise HTTPException(status_code=404, detail="Referenced stay booking not found.")
+    if stay and stay.status not in {"Reserved", "Confirmed", "Checked In"}:
+        raise HTTPException(status_code=409, detail="Referenced stay booking is not active.")
 
     if data.customer_id:
-        customer = db.get(Customer, data.customer_id)
+        customer = db.query(Customer).filter(
+            Customer.id == data.customer_id,
+            Customer.is_deleted.is_(False),
+        ).first()
         if not customer:
             raise HTTPException(status_code=404, detail="Selected customer not found.")
     elif stay:
         customer = resolve_customer_for_stay(db, stay)
         if not customer:
             raise HTTPException(status_code=422, detail="Could not resolve a guest/customer profile from the selected stay booking.")
+    elif package_booking:
+        customer = db.query(Customer).filter(
+            Customer.id == package_booking.customer_id,
+            Customer.is_deleted.is_(False),
+        ).first()
+        if not customer:
+            raise HTTPException(status_code=422, detail="Could not resolve a customer profile from the selected package booking.")
+    elif activity_booking:
+        customer = db.query(Customer).filter(
+            Customer.id == activity_booking.customer_id,
+            Customer.is_deleted.is_(False),
+        ).first()
+        if not customer:
+            raise HTTPException(status_code=422, detail="Could not resolve a customer profile from the selected activity booking.")
     else:
         raise HTTPException(status_code=422, detail="Please select a customer or linked stay guest.")
 
@@ -1604,11 +1651,6 @@ def create_booking(
     if data.route_id and (not route or route.is_deleted or not route.is_active):
         raise HTTPException(status_code=404, detail="Selected route is unavailable.")
 
-    if data.package_booking_id and not db.get(PackageBooking, data.package_booking_id):
-        raise HTTPException(status_code=404, detail="Referenced package booking not found.")
-    if data.activity_booking_id and not db.get(ActivityBooking, data.activity_booking_id):
-        raise HTTPException(status_code=404, detail="Referenced activity booking not found.")
-
     pickup_t = parse_hhmm(data.pickup_time)
     validate_not_past_pickup(data.pickup_date, pickup_t)
     duration = data.estimated_duration_minutes or (route.estimated_duration_minutes if route else 60)
@@ -1617,10 +1659,12 @@ def create_booking(
 
     if (data.vehicle_id and not data.driver_id) or (data.driver_id and not data.vehicle_id):
         raise HTTPException(status_code=422, detail="Assign both a vehicle and a driver together, or leave both unassigned.")
+    if not data.vehicle_id or not data.driver_id:
+        raise HTTPException(status_code=422, detail="Select an available vehicle and driver before creating the transport booking.")
 
     vehicle = None
     driver = None
-    initial_status = TransportBookingStatus.CONFIRMED.value
+    initial_status = TransportBookingStatus.ASSIGNED.value
     if data.vehicle_id and data.driver_id:
         vehicle, driver = validate_vehicle_and_driver_for_assignment(
             db,
@@ -1762,7 +1806,10 @@ def update_booking(
     new_pax = updates.get("passenger_count", b.passenger_count)
 
     if "customer_id" in updates and updates["customer_id"] is not None:
-        if not db.get(Customer, updates["customer_id"]):
+        if not db.query(Customer.id).filter(
+            Customer.id == updates["customer_id"],
+            Customer.is_deleted.is_(False),
+        ).first():
             raise HTTPException(status_code=404, detail="Selected customer not found.")
     if "stay_booking_id" in updates and updates["stay_booking_id"] is not None:
         stay = (
@@ -1786,8 +1833,8 @@ def update_booking(
 
     veh_id_in = updates.pop("vehicle_id", b.vehicle_id) if ("vehicle_id" in updates or "driver_id" in updates) else b.vehicle_id
     drv_id_in = updates.pop("driver_id", b.driver_id) if ("vehicle_id" in updates or "driver_id" in updates) else b.driver_id
-    if (veh_id_in and not drv_id_in) or (drv_id_in and not veh_id_in):
-        raise HTTPException(status_code=422, detail="Assign both a vehicle and a driver together, or leave both unassigned.")
+    if not veh_id_in or not drv_id_in:
+        raise HTTPException(status_code=422, detail="A transport booking must keep an assigned vehicle and driver.")
 
     prev_veh_id = b.vehicle_id
     prev_drv_id = b.driver_id
@@ -1846,8 +1893,6 @@ def update_booking(
             )
             if b.status in {TransportBookingStatus.PENDING.value, TransportBookingStatus.CONFIRMED.value}:
                 b.status = TransportBookingStatus.ASSIGNED.value
-        elif b.status == TransportBookingStatus.ASSIGNED.value:
-            b.status = TransportBookingStatus.CONFIRMED.value
     else:
         for a in b.assignments:
             if a.assignment_status in ACTIVE_TRIP_STATUSES:
@@ -1968,20 +2013,16 @@ def update_trip_status(
             detail=f"Cannot transition booking from '{b.status}' to '{data.status}'. Allowed: {sorted(allowed)}",
         )
 
-    if data.status in {TransportBookingStatus.ASSIGNED.value, TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.IN_PROGRESS.value, TransportBookingStatus.COMPLETED.value}:
+    if data.status in {TransportBookingStatus.ASSIGNED.value, TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.PICKED.value, TransportBookingStatus.COMPLETED.value}:
         if not b.vehicle_id or not b.driver_id:
             raise HTTPException(status_code=409, detail="Assign a vehicle and driver before advancing trip status.")
 
     prev_status = b.status
     b.status = data.status
-    if data.status == TransportBookingStatus.CANCELLED.value:
-        b.cancellation_reason = data.reason
-        b.cancelled_at = get_kolkata_now()
-
     active_a = next((a for a in b.assignments if a.assignment_status in ACTIVE_TRIP_STATUSES), None)
     if active_a:
         active_a.assignment_status = data.status
-        if data.status == TransportBookingStatus.IN_PROGRESS.value and not active_a.actual_departure_at:
+        if data.status == TransportBookingStatus.PICKED.value and not active_a.actual_departure_at:
             active_a.actual_departure_at = data.actual_departure_at or get_kolkata_now()
         elif data.actual_departure_at:
             active_a.actual_departure_at = data.actual_departure_at
@@ -2002,10 +2043,8 @@ def update_trip_status(
 
     sched_status_map = {
         TransportBookingStatus.DRIVER_EN_ROUTE.value: "En Route",
-        TransportBookingStatus.IN_PROGRESS.value: "In Progress",
+        TransportBookingStatus.PICKED.value: "Picked",
         TransportBookingStatus.COMPLETED.value: "Completed",
-        TransportBookingStatus.CANCELLED.value: "Cancelled",
-        TransportBookingStatus.NO_SHOW.value: "No Show",
     }
     for s in b.schedules:
         if data.status in sched_status_map:
@@ -2061,7 +2100,10 @@ def list_schedules(
     if driver_id:
         q = q.filter(TransportSchedule.driver_id == driver_id)
     if status_filter:
-        q = q.filter(TransportBooking.status == status_filter)
+        if status_filter == TransportBookingStatus.PICKED.value:
+            q = q.filter(TransportBooking.status.in_([TransportBookingStatus.PICKED.value, TransportBookingStatus.IN_PROGRESS.value]))
+        else:
+            q = q.filter(TransportBooking.status == status_filter)
 
     rows = q.order_by(TransportSchedule.scheduled_date.asc(), TransportSchedule.start_time.asc()).all()
     return [
@@ -2070,7 +2112,7 @@ def list_schedules(
             "booking_id": s.booking_id,
             "booking_number": s.booking.booking_number,
             "booking_type": s.booking.booking_type,
-            "booking_status": s.booking.status,
+            "booking_status": "Picked" if s.booking.status == TransportBookingStatus.IN_PROGRESS.value else s.booking.status,
             "customer_name": s.booking.customer.full_name if s.booking.customer else "",
             "customer_phone": s.booking.customer.phone if s.booking.customer else "",
             "pickup_location": s.booking.pickup_location,
@@ -2085,7 +2127,7 @@ def list_schedules(
             "scheduled_date": s.scheduled_date,
             "start_time": _serialize_time(s.start_time),
             "end_time": _serialize_time(s.end_time),
-            "status": s.booking.status,
+            "status": "Picked" if s.booking.status == TransportBookingStatus.IN_PROGRESS.value else s.booking.status,
             "notes": s.notes,
         }
         for s in rows
@@ -2144,7 +2186,7 @@ def create_maintenance(
             .filter(
                 TransportAssignment.vehicle_id == v.id,
                 TransportAssignment.assignment_status.in_(
-                    [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.IN_PROGRESS.value]
+                    [TransportBookingStatus.DRIVER_EN_ROUTE.value, TransportBookingStatus.PICKED.value, TransportBookingStatus.IN_PROGRESS.value]
                 ),
             )
             .first()
@@ -2355,6 +2397,17 @@ def list_invoices(
     }
 
 
+@router.get("/invoices/{invoice_id}")
+def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
+    invoice = db.query(Invoice).filter(
+        Invoice.id == invoice_id,
+        Invoice.source_module == BUSINESS_CONTEXT,
+    ).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Transport invoice not found.")
+    return _serialize_invoice(invoice, db)
+
+
 @router.post("/invoices", status_code=201)
 def create_invoice(data: TransportInvoiceCreate, db: Session = Depends(get_db)):
     booking = (
@@ -2364,8 +2417,8 @@ def create_invoice(data: TransportInvoiceCreate, db: Session = Depends(get_db)):
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Transport booking not found.")
-    if booking.status == TransportBookingStatus.CANCELLED.value:
-        raise HTTPException(status_code=409, detail="Cannot generate an invoice for a cancelled booking.")
+    if booking.status != TransportBookingStatus.COMPLETED.value:
+        raise HTTPException(status_code=409, detail="Complete the transport trip before generating its invoice.")
 
     existing = (
         db.query(Invoice)
@@ -2429,15 +2482,15 @@ def record_payment(
     method_enum = PAYMENT_METHOD_ENUM_MAP.get(data.payment_method)
     if not method_enum:
         raise HTTPException(status_code=422, detail=f"Unsupported payment method '{data.payment_method}'.")
-
-    if data.payment_type == "Refund":
-        if pay_amount > money(inv.paid_amount):
-            raise HTTPException(status_code=422, detail=f"Refund amount cannot exceed paid amount (INR {money(inv.paid_amount)}).")
-    else:
-        if inv.payment_status == PaymentStatus.PAID or money(inv.balance_due) <= Decimal("0.00"):
-            raise HTTPException(status_code=409, detail="Invoice is already fully paid.")
-        if pay_amount > money(inv.balance_due):
-            raise HTTPException(status_code=422, detail=f"Amount exceeds remaining balance due (INR {money(inv.balance_due)}).")
+    if data.payment_type != "Full":
+        raise HTTPException(status_code=422, detail="Transport invoices require one full payment; installments and refunds are not supported here.")
+    booking = db.get(TransportBooking, inv.source_reference_id) if inv.source_reference_id else None
+    if not booking or booking.status != TransportBookingStatus.COMPLETED.value:
+        raise HTTPException(status_code=409, detail="Complete the transport trip before collecting payment.")
+    if inv.payment_status == PaymentStatus.PAID or money(inv.balance_due) <= Decimal("0.00"):
+        raise HTTPException(status_code=409, detail="Invoice is already fully paid.")
+    if pay_amount != money(inv.balance_due):
+        raise HTTPException(status_code=422, detail=f"Collect the full balance due in one payment (INR {money(inv.balance_due)}).")
 
     payment = Payment(
         invoice_id=inv.id,

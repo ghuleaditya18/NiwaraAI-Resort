@@ -175,6 +175,7 @@ class TestPrompt2CrudIntegrity(unittest.TestCase):
             phone="9820099887",
             is_therapist=True,
             is_active=True,
+            service_categories=[cat],
         )
         self.db.add_all([cust, staff])
         self.db.commit()
@@ -333,6 +334,7 @@ class TestPrompt2CrudIntegrity(unittest.TestCase):
             phone="9866677788",
             is_therapist=True,
             is_active=True,
+            service_categories=[cat],
         )
         self.db.add_all([srv, cust, staff])
         self.db.commit()
@@ -373,10 +375,10 @@ class TestPrompt2CrudIntegrity(unittest.TestCase):
             "staff_id": staff.id,
             "booking_date": b_date.isoformat(),
             "start_time": "11:05",
-            "service_items": [{"service_id": srv.id, "quantity": 1}],
+            "service_items": [{"service_id": srv.id, "quantity": 1, "staff_id": staff.id, "start_time": "11:05"}],
         }
         res_conflict = self.client.post("/api/spa/bookings", json=payload, headers=self.spa_headers)
-        self.assertEqual(res_conflict.status_code, 409)
+        self.assertEqual(res_conflict.status_code, 409, res_conflict.text)
         self.assertIn("Scheduling conflict", res_conflict.json()["detail"])
 
         # Attempt to create booking starting at 11:15 (buffer has cleared -> succeeds)
@@ -385,7 +387,7 @@ class TestPrompt2CrudIntegrity(unittest.TestCase):
             "staff_id": staff.id,
             "booking_date": b_date.isoformat(),
             "start_time": "11:15",
-            "service_items": [{"service_id": srv.id, "quantity": 1}],
+            "service_items": [{"service_id": srv.id, "quantity": 1, "staff_id": staff.id, "start_time": "11:15"}],
         }
         res_valid = self.client.post("/api/spa/bookings", json=payload_valid, headers=self.spa_headers)
         self.assertEqual(res_valid.status_code, 201)

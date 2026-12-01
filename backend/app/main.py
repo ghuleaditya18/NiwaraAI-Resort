@@ -13,9 +13,11 @@ from app.api.menu import router as menu_router
 from app.api.customer import router as customer_router
 from app.api.table import router as table_router
 from app.api.order import router as order_router
+from app.api.dining_sessions import router as dining_sessions_router
 from app.api.invoice import router as invoice_router
 from app.api.payment import router as payment_router
 from app.api.dashboard import router as dashboard_router
+from app.api.reports import router as restaurant_reports_router
 from app.api.spa import spa_router
 from app.api.inventory import router as inventory_router
 from app.api.search import router as search_router
@@ -28,6 +30,7 @@ from app.api.transport import router as transport_router
 from app.core.image_upload import UPLOAD_ROOT
 from app.db.session import engine, get_db
 from app.services.order_service import stale_orders_background_worker
+from app.services.activities_service import activity_booking_lifecycle_worker
 from app.core.branding import APP_NAME
 
 
@@ -35,19 +38,21 @@ from app.core.branding import APP_NAME
 async def lifespan(app: FastAPI):
     # Start the background worker for automatic stale order expiration
     worker_task = asyncio.create_task(stale_orders_background_worker(interval_seconds=300))
+    activity_worker_task = asyncio.create_task(activity_booking_lifecycle_worker(interval_seconds=60))
     try:
         yield
     finally:
         worker_task.cancel()
+        activity_worker_task.cancel()
         try:
-            await worker_task
+            await asyncio.gather(worker_task, activity_worker_task, return_exceptions=True)
         except (asyncio.CancelledError, Exception):
             pass
 
 
 app = FastAPI(
     title=f"{APP_NAME} Unified Resort Management API",
-    description=f"{APP_NAME} APIs for Restaurant, Spa & Wellness, and Villas & Units",
+    description=f"{APP_NAME} unified APIs for Restaurant, Spa & Wellness, Villas & Units, Packages, Activities, and Transport",
     version="1.0.0",
     lifespan=lifespan,
 )
@@ -79,12 +84,15 @@ app.include_router(customer_router, prefix="/api/customers")
 app.include_router(table_router, prefix="/api/tables")
 
 app.include_router(order_router, prefix="/api/orders")
+app.include_router(dining_sessions_router, prefix="/api/dining-sessions")
 
 app.include_router(invoice_router, prefix="/api/invoices")
 
 app.include_router(payment_router, prefix="/api/payments")
 
 app.include_router(dashboard_router, prefix="/api/dashboard", tags=["Dashboard"])
+
+app.include_router(restaurant_reports_router, prefix="/api/reports", tags=["Restaurant Reports"])
 
 app.include_router(spa_router, prefix="/api/spa")
 

@@ -10,6 +10,7 @@ from app.models.entities import (
     OrderStatus,
     TableStatus,
 )
+from app.services.restaurant_dining import get_active_dining_session
 from app.api.deps import require_roles, require_restaurant_context
 
 from app.schemas.table import (
@@ -71,8 +72,7 @@ def has_active_orders(db: Session, table_id: int, business_date_only: bool = Tru
             )
 
     active_order = query.first()
-
-    return active_order is not None
+    return active_order is not None or get_active_dining_session(db, table_id) is not None
 
 
 # ==========================================

@@ -78,6 +78,7 @@ class TransportBookingStatus(str, Enum):
     CONFIRMED = "Confirmed"
     ASSIGNED = "Assigned"
     DRIVER_EN_ROUTE = "Driver En Route"
+    PICKED = "Picked"
     IN_PROGRESS = "In Progress"
     COMPLETED = "Completed"
     CANCELLED = "Cancelled"

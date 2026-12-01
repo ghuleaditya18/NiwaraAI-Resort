@@ -152,8 +152,9 @@ def update_profile(
 
     phone = data.phone
     if current_user.staff_profile:
-        if phone:
-            current_user.staff_profile.phone = phone
+        # A blank optional phone in the profile form means the contact number
+        # was cleared. Persist that change instead of returning the old value.
+        current_user.staff_profile.phone = phone or ""
     elif phone:
         new_staff = Staff(
             user_id=current_user.id,

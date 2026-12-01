@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import or_, func
 
 from app.core.date_utils import get_date_range, get_kolkata_now
+from app.services.restaurant_dining import get_active_dining_session, new_dining_session_reference
 
 from app.db.session import get_db
 from app.services.order_service import cancel_stale_orders
@@ -19,6 +20,7 @@ from app.models.entities import (
     User,
     Customer,
     RestaurantTable,
+    RestaurantDiningSession,
     MenuCategory,
     MenuItem,
     Order,
@@ -78,18 +80,14 @@ EDITABLE_STATUSES = {
 ALLOWED_TRANSITIONS = {
     OrderStatus.PENDING: {
         OrderStatus.CONFIRMED,
-        OrderStatus.READY,
-        OrderStatus.PREPARING,  # legacy compatibility
         OrderStatus.CANCELLED,
     },
     OrderStatus.CONFIRMED: {
-        OrderStatus.READY,
-        OrderStatus.PREPARING,  # legacy compatibility
+        OrderStatus.PREPARING,
         OrderStatus.CANCELLED,
     },
-    OrderStatus.PREPARING: {  # legacy compatibility
+    OrderStatus.PREPARING: {
         OrderStatus.READY,
-        OrderStatus.SERVED,
         OrderStatus.CANCELLED,
     },
     OrderStatus.READY: {
@@ -107,19 +105,22 @@ ALLOWED_TRANSITIONS = {
 # ==========================================
 
 
-def get_order_record(db: Session, order_id: int):
-    order = (
+def get_order_record(db: Session, order_id: int, *, lock: bool = False):
+    query = (
         db.query(Order)
         .options(
             joinedload(Order.customer),
             joinedload(Order.table),
+            joinedload(Order.dining_session),
             joinedload(Order.invoice).selectinload(Invoice.payments),
             selectinload(Order.items),
             selectinload(Order.status_history),
         )
         .filter(Order.id == order_id)
-        .first()
     )
+    if lock:
+        query = query.with_for_update(of=Order)
+    order = query.first()
 
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
@@ -135,7 +136,12 @@ def build_order_response(order):
 
     invoice_id = order.invoice.id if order.invoice else None
     invoice_number = order.invoice.invoice_number if order.invoice else None
-    payment_status = order.invoice.payment_status if order.invoice else None
+    session_invoice = order.dining_session.invoice if order.dining_session else None
+    payment_status = (
+        order.invoice.payment_status
+        if order.invoice
+        else session_invoice.payment_status if session_invoice else None
+    )
 
     if order.invoice:
         tax_amount = order.invoice.gst_amount
@@ -164,7 +170,7 @@ def build_order_response(order):
         )
         outstanding_balance = max(Decimal("0.00"), total_amount - amount_paid)
     else:
-        tax_amount = (subtotal * Decimal("5.00") / Decimal("100")).quantize(
+        tax_amount = (subtotal * Decimal("8.00") / Decimal("100")).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
         total_amount = subtotal + tax_amount
@@ -203,6 +209,8 @@ def build_order_response(order):
         archived_at=order.archived_at,
         archived_by=order.archived_by,
         archive_reason=order.archive_reason,
+        dining_session_id=order.dining_session_id,
+        dining_session_reference=order.dining_session.session_reference if order.dining_session else None,
     )
 
 
@@ -245,6 +253,7 @@ def ensure_editable_order(order):
 
 def refresh_table_status(db: Session, table_id: int):
     db.flush()
+    active_session = get_active_dining_session(db, table_id)
 
     today_start, today_end = get_date_range("today")
     query = (
@@ -265,9 +274,7 @@ def refresh_table_status(db: Session, table_id: int):
     table = db.query(RestaurantTable).filter(RestaurantTable.id == table_id).first()
 
     if table:
-        expected_status = (
-            TableStatus.OCCUPIED if active_order else TableStatus.AVAILABLE
-        )
+        expected_status = TableStatus.OCCUPIED if active_session or active_order else TableStatus.AVAILABLE
         if table.status != expected_status:
             table.status = expected_status
 
@@ -283,7 +290,17 @@ def create_order(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
+    if data.client_request_id:
+        existing = db.query(Order).filter(Order.client_request_id == data.client_request_id).first()
+        if existing is not None:
+            return build_order_response(get_order_record(db, existing.id))
+
+    customer = (
+        db.query(Customer)
+        .filter(Customer.id == data.customer_id, Customer.is_deleted.is_(False))
+        .with_for_update()
+        .first()
+    )
 
     if customer is None:
         raise HTTPException(status_code=404, detail="Customer not found.")
@@ -307,12 +324,68 @@ def create_order(
             detail="This restaurant table is inactive.",
         )
 
-    # Multiple orders are allowed on an occupied table.
+    if data.guest_count > table.capacity and data.dining_session_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Table {table.table_number} seats up to {table.capacity} guests. Choose a table with enough capacity.",
+        )
 
     try:
+        dining_session = None
+        if data.dining_session_id is not None:
+            dining_session = (
+                db.query(RestaurantDiningSession)
+                .filter(RestaurantDiningSession.id == data.dining_session_id)
+                .with_for_update()
+                .first()
+            )
+            if dining_session is None:
+                raise HTTPException(status_code=404, detail="Dining session not found.")
+            if dining_session.status != "Open":
+                raise HTTPException(status_code=409, detail="New orders can only be added to an open dining session.")
+            if dining_session.table_id != data.table_id or dining_session.customer_id != data.customer_id:
+                raise HTTPException(status_code=409, detail="The order must use the dining session's table and customer.")
+        else:
+            dining_session = get_active_dining_session(db, data.table_id, lock=True)
+            if dining_session:
+                if dining_session.status != "Open":
+                    raise HTTPException(status_code=409, detail="This dining session has requested its bill and cannot accept new orders.")
+                if dining_session.customer_id != data.customer_id:
+                    raise HTTPException(status_code=409, detail="This occupied table belongs to another customer's active dining session.")
+            else:
+                today_start, today_end = get_date_range("today")
+                legacy_orders = db.query(Order).filter(
+                    Order.table_id == data.table_id,
+                    Order.dining_session_id.is_(None),
+                    Order.status.notin_(list(TERMINAL_STATUSES)),
+                )
+                if today_start is not None and today_end is not None:
+                    legacy_orders = legacy_orders.filter(Order.created_at >= today_start, Order.created_at <= today_end)
+                legacy_orders = legacy_orders.all()
+                if any(order.customer_id != data.customer_id for order in legacy_orders):
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The table has active orders for another customer. Complete them before opening a new dining session.",
+                    )
+                dining_session = RestaurantDiningSession(
+                    session_reference=new_dining_session_reference(),
+                    table_id=data.table_id,
+                    customer_id=data.customer_id,
+                    opened_by_user_id=current_user.id,
+                    opened_at=get_kolkata_now(),
+                    status="Open",
+                    guest_count=data.guest_count,
+                )
+                db.add(dining_session)
+                db.flush()
+                for legacy_order in legacy_orders:
+                    legacy_order.dining_session_id = dining_session.id
+
         new_order = Order(
             customer_id=data.customer_id,
             table_id=data.table_id,
+            dining_session_id=dining_session.id,
+            client_request_id=data.client_request_id,
             created_by_user_id=current_user.id,
             status=OrderStatus.PENDING,
             special_instructions=data.special_instructions,
@@ -359,6 +432,12 @@ def create_order(
         order = get_order_record(db, new_order.id)
         return build_order_response(order)
 
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="The order could not be created because the table session changed. Refresh and try again.",
+        ) from exc
     except Exception:
         db.rollback()
         raise
@@ -587,7 +666,12 @@ def get_all_orders(
 def get_order_customers(
     db: Session = Depends(get_db),
 ):
-    customers = db.query(Customer).order_by(Customer.full_name.asc()).all()
+    customers = (
+        db.query(Customer)
+        .filter(Customer.is_deleted.is_(False))
+        .order_by(Customer.full_name.asc())
+        .all()
+    )
 
     return [
         {
@@ -613,6 +697,7 @@ def get_order_tables(
     today_start, today_end = get_date_range("today")
 
     updated = False
+    active_sessions = {}
     for table in tables:
         query = (
             db.query(Order.id)
@@ -628,9 +713,9 @@ def get_order_tables(
             )
         active_order = query.first()
 
-        expected_status = (
-            TableStatus.OCCUPIED if active_order else TableStatus.AVAILABLE
-        )
+        active_session = get_active_dining_session(db, table.id)
+        active_sessions[table.id] = active_session
+        expected_status = TableStatus.OCCUPIED if active_session or active_order else TableStatus.AVAILABLE
         if table.status != expected_status:
             table.status = expected_status
             updated = True
@@ -642,7 +727,11 @@ def get_order_tables(
         {
             "id": table.id,
             "table_number": table.table_number,
+            "seating_capacity": table.capacity,
             "status": table.status,
+            "active_session_id": active_sessions[table.id].id if active_sessions[table.id] else None,
+            "active_session_reference": active_sessions[table.id].session_reference if active_sessions[table.id] else None,
+            "active_session_status": active_sessions[table.id].status if active_sessions[table.id] else None,
         }
         for table in tables
     ]
@@ -876,11 +965,23 @@ def update_order_status(
             ),
         )
 
-    if data.status == OrderStatus.COMPLETED:
+    if data.status == OrderStatus.COMPLETED and order.dining_session_id:
+        session_invoice = order.dining_session.invoice if order.dining_session else None
+        if (
+            session_invoice is None
+            or session_invoice.payment_status != PaymentStatus.PAID
+            or session_invoice.balance_due > Decimal("0.00")
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Orders in a dining session can only be completed after its consolidated bill is fully paid.",
+            )
+
+    if data.status == OrderStatus.COMPLETED and not order.dining_session_id:
         # If no invoice exists, auto-generate invoice
         if order.invoice is None:
             subtotal = sum((item.line_total for item in order.items), Decimal("0.00"))
-            gst_rate = Decimal("5.00")
+            gst_rate = Decimal("8.00")
             gst_amount = (subtotal * gst_rate / Decimal("100")).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
@@ -921,7 +1022,7 @@ def update_order_status(
 
     try:
         # Trigger atomic stock deduction when transitioning to READY or PREPARING
-        if data.status in {OrderStatus.READY, OrderStatus.PREPARING}:
+        if data.status == OrderStatus.PREPARING:
             deduct_inventory_for_order(db=db, order=order, user_id=current_user.id)
 
         # Trigger atomic stock restoration if cancelling an order that reached READY, PREPARING, or SERVED
@@ -980,7 +1081,37 @@ def record_order_payment(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    order = get_order_record(db, order_id)
+    if data.client_request_id:
+        existing_payment = (
+            db.query(Payment)
+            .join(Invoice, Payment.invoice_id == Invoice.id)
+            .filter(Payment.client_request_id == data.client_request_id)
+            .first()
+        )
+        if existing_payment is not None:
+            if existing_payment.invoice.order_id != order_id or existing_payment.invoice.dining_session_id is not None:
+                raise HTTPException(status_code=409, detail="This payment request was already used for another transaction.")
+            return build_order_response(get_order_record(db, order_id))
+
+    order = get_order_record(db, order_id, lock=True)
+
+    if data.client_request_id:
+        repeated_payment = (
+            db.query(Payment)
+            .join(Invoice, Payment.invoice_id == Invoice.id)
+            .filter(Payment.client_request_id == data.client_request_id)
+            .first()
+        )
+        if repeated_payment is not None:
+            if repeated_payment.invoice.order_id != order_id or repeated_payment.invoice.dining_session_id is not None:
+                raise HTTPException(status_code=409, detail="This payment request was already used for another transaction.")
+            return build_order_response(order)
+
+    if order.dining_session_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Collect payment through the consolidated dining session invoice.",
+        )
 
     if order.status != OrderStatus.SERVED:
         raise HTTPException(
@@ -994,7 +1125,7 @@ def record_order_payment(
     # Auto-create invoice if missing
     if order.invoice is None:
         subtotal = sum((item.line_total for item in order.items), Decimal("0.00"))
-        gst_rate = Decimal("5.00")
+        gst_rate = Decimal("8.00")
         gst_amount = (subtotal * gst_rate / Decimal("100")).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
@@ -1005,6 +1136,8 @@ def record_order_payment(
             gst_rate=gst_rate,
             gst_amount=gst_amount,
             total_amount=total_amount,
+            paid_amount=Decimal("0.00"),
+            balance_due=total_amount,
             payment_status=PaymentStatus.PENDING,
         )
         db.add(invoice)
@@ -1045,12 +1178,15 @@ def record_order_payment(
         status=PaymentStatus.PAID,
         paid_at=now,
         reference_number=data.reference_number,
+        client_request_id=data.client_request_id,
     )
     db.add(new_payment)
     db.flush()
 
     new_total_paid = amount_paid_so_far + data.amount
     new_outstanding = max(Decimal("0.00"), invoice.total_amount - new_total_paid)
+    invoice.paid_amount = min(invoice.total_amount, new_total_paid)
+    invoice.balance_due = new_outstanding
 
     # If fully settled:
     if new_outstanding == Decimal("0.00"):
@@ -1142,6 +1278,10 @@ def bulk_archive_orders(
 
         # Rule 2: Must be older than retention days
         order_time = order.created_at
+        if order_time.tzinfo is None:
+            # SQLite returns timezone-aware DateTime values as naive; interpret
+            # persisted resort timestamps in the application's Kolkata zone.
+            order_time = order_time.replace(tzinfo=cutoff.tzinfo)
         if order_time > cutoff:
             excluded_details.append({
                 "order_id": order.id,

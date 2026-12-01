@@ -18,6 +18,7 @@ from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
 from app.models import Customer, Staff, User
+from app.models.activities import Activity, ActivityBooking
 from app.models.entities import UserRole
 from app.services import transport_service
 
@@ -237,6 +238,7 @@ class TestTransportModule(unittest.TestCase):
         )
         self.assertEqual(d2.status_code, 201, d2.text)
         d2_id = d2.json()["id"]
+        self.assertEqual(d2.json()["licence_alert"], "Licence Expired")
 
         # Route & Service
         rt = self.client.post(
@@ -363,6 +365,16 @@ class TestTransportModule(unittest.TestCase):
         self.assertEqual(bk_data["status"], "Assigned")
         self.assertEqual(Decimal(bk_data["total_amount"]), Decimal("2200.00"))
 
+        schedule = self.client.get(
+            "/api/transport/schedules",
+            headers=self.trn_headers,
+            params={"date_from": tomorrow.isoformat(), "date_to": tomorrow.isoformat()},
+        )
+        scheduled_trip = next(row for row in schedule.json() if row["booking_id"] == bk_id)
+        self.assertEqual(scheduled_trip["booking_status"], "Assigned")
+        self.assertEqual(scheduled_trip["vehicle_id"], v2_id)
+        self.assertEqual(scheduled_trip["driver_id"], d1_id)
+
         # Overlapping assignment on v2 at 10:30 rejected (409)
         overlap = self.client.post(
             "/api/transport/bookings",
@@ -390,15 +402,42 @@ class TestTransportModule(unittest.TestCase):
         )
         self.assertEqual(bad_jump.status_code, 422)
 
-        # Valid lifecycle Assigned -> Driver En Route -> In Progress -> Completed
+        # Valid lifecycle Assigned -> Driver En Route -> Picked -> Completed
         for step_payload in [
             {"status": "Driver En Route"},
-            {"status": "In Progress", "start_odometer_km": 12000},
+            {"status": "Picked", "start_odometer_km": 12000},
             {"status": "Completed", "end_odometer_km": 12035, "remarks": "Smooth airport pickup"},
         ]:
             st = self.client.patch(f"/api/transport/bookings/{bk_id}/status", headers=self.trn_headers, json=step_payload)
             self.assertEqual(st.status_code, 200, st.text)
+            if step_payload["status"] in {"Driver En Route", "Picked"}:
+                self.assertEqual(
+                    self.client.get(f"/api/transport/vehicles/{v2_id}", headers=self.trn_headers).json()["status"],
+                    "On Trip",
+                )
+                driver_rows = self.client.get("/api/transport/drivers", headers=self.trn_headers).json()["items"]
+                self.assertEqual(next(row for row in driver_rows if row["id"] == d1_id)["availability_status"], "On Trip")
         self.assertEqual(st.json()["status"], "Completed")
+        self.assertEqual(
+            self.client.get(f"/api/transport/vehicles/{v2_id}", headers=self.trn_headers).json()["status"],
+            "Available",
+        )
+        driver_rows = self.client.get("/api/transport/drivers", headers=self.trn_headers).json()["items"]
+        self.assertEqual(next(row for row in driver_rows if row["id"] == d1_id)["availability_status"], "Available")
+
+        for obsolete_status in ["Pending", "Confirmed", "In Progress", "Cancelled", "No Show"]:
+            rejected = self.client.patch(
+                f"/api/transport/bookings/{bk_id}/status",
+                headers=self.trn_headers,
+                json={"status": obsolete_status},
+            )
+            self.assertEqual(rejected.status_code, 422, f"{obsolete_status} should no longer be a trip status")
+        backward_transition = self.client.patch(
+            f"/api/transport/bookings/{bk_id}/status",
+            headers=self.trn_headers,
+            json={"status": "Assigned"},
+        )
+        self.assertEqual(backward_transition.status_code, 422)
 
         # Maintenance makes vehicle unavailable and restores on completion
         maint = self.client.post(
@@ -406,10 +445,10 @@ class TestTransportModule(unittest.TestCase):
             headers=self.trn_headers,
             json={
                 "vehicle_id": v2_id,
-                "maintenance_type": "Routine Service",
+                "maintenance_type": "Oil Change",
                 "service_date": today.isoformat(),
-                "service_description": "10,000 km service & brake check",
-                "cost": "4500.00",
+                "service_description": "Engine oil and filter change",
+                "cost": "3500.00",
                 "status": "In Progress",
             },
         )
@@ -440,13 +479,27 @@ class TestTransportModule(unittest.TestCase):
                 "record_date": today.isoformat(),
                 "expense_category": "Fuel",
                 "fuel_type": "Petrol",
-                "quantity": "20.00",
-                "cost_per_unit": "100.00",
+                "quantity": "40.00",
+                "cost_per_unit": "95.00",
+                "odometer_km": 42150,
             },
         )
         self.assertEqual(exp.status_code, 201, exp.text)
 
-        # Invoice + Partial Payment + Full Payment + PDF + Reports + Global Search
+        maintenance_report = self.client.get(
+            "/api/transport/reports",
+            headers=self.trn_headers,
+            params={"report_type": "maintenance", "date_from": today.isoformat(), "date_to": today.isoformat()},
+        )
+        self.assertTrue(any(row["maintenance_type"] == "Oil Change" for row in maintenance_report.json()["items"]))
+        expense_report = self.client.get(
+            "/api/transport/reports",
+            headers=self.trn_headers,
+            params={"report_type": "fuel_expenses", "date_from": today.isoformat(), "date_to": today.isoformat()},
+        )
+        self.assertEqual(Decimal(expense_report.json()["summary"]["total_expense"]), Decimal("3800.00"))
+
+        # Invoice + one-time full payment + PDF + Reports + Global Search
         inv = self.client.post(
             "/api/transport/invoices",
             headers=self.trn_headers,
@@ -456,18 +509,17 @@ class TestTransportModule(unittest.TestCase):
         inv_id = inv.json()["id"]
         self.assertEqual(Decimal(inv.json()["total_amount"]), Decimal("2310.00"))
 
-        p1 = self.client.post(
+        partial = self.client.post(
             f"/api/transport/invoices/{inv_id}/payments",
             headers=self.trn_headers,
-            json={"amount": "1000.00", "payment_method": "UPI", "payment_type": "Advance"},
+            json={"amount": "1000.00", "payment_method": "UPI", "payment_type": "Full"},
         )
-        self.assertEqual(p1.status_code, 200, p1.text)
-        self.assertEqual(p1.json()["invoice"]["payment_status"], "Partially Paid")
+        self.assertEqual(partial.status_code, 422, partial.text)
 
         p2 = self.client.post(
             f"/api/transport/invoices/{inv_id}/payments",
             headers=self.trn_headers,
-            json={"amount": "1310.00", "payment_method": "Card", "payment_type": "Full"},
+            json={"amount": "2310.00", "payment_method": "Card", "payment_type": "Full"},
         )
         self.assertEqual(p2.status_code, 200, p2.text)
         self.assertEqual(p2.json()["invoice"]["payment_status"], "Paid")
@@ -509,6 +561,19 @@ class TestTransportModule(unittest.TestCase):
         )
         self.assertEqual(v_min.status_code, 201, v_min.text)
         self.assertEqual(v_min.json()["vehicle_type"], "SUV")
+        driver_min = self.client.post(
+            "/api/transport/drivers",
+            headers=self.trn_headers,
+            json={
+                "driver_name": "Rohan Naik",
+                "phone": "9822012346",
+                "licence_number": "GA01-2019-001235",
+                "licence_validity": (today + timedelta(days=365)).isoformat(),
+                "experience_years": 5,
+                "assigned_vehicle_id": v_min.json()["id"],
+            },
+        )
+        self.assertEqual(driver_min.status_code, 201, driver_min.text)
 
         # 2. Staff lookup returns ONLY staff with designation matching driver (ss3)
         db = TestSession()
@@ -596,6 +661,8 @@ class TestTransportModule(unittest.TestCase):
                 "pickup_time": "12:00",
                 "passenger_count": 2,
                 "base_price": "1200.00",
+                "vehicle_id": v_min.json()["id"],
+                "driver_id": driver_min.json()["id"],
             },
         )
         self.assertEqual(bk2.status_code, 201, bk2.text)
@@ -615,6 +682,243 @@ class TestTransportModule(unittest.TestCase):
         self.assertEqual(edited.json()["pickup_location"], "Pune Railway Station")
         self.assertEqual(edited.json()["passenger_count"], 4)
         self.assertEqual(Decimal(edited.json()["total_amount"]), Decimal("1500.00"))
+        self.assertEqual(edited.json()["status"], "Assigned")
+
+    def test_04_transport_acceptance_workflows(self):
+        today = get_kolkata_today()
+        tomorrow = today + timedelta(days=1)
+        cats = self.client.get("/api/transport/categories", headers=self.trn_headers).json()
+        suv_cat_id = next(c["id"] for c in cats if c["name"] == "SUV")
+
+        vehicle = self.client.post(
+            "/api/transport/vehicles",
+            headers=self.trn_headers,
+            json={
+                "vehicle_name": "Innova Crysta",
+                "registration_number": "GA-01-AB-1234",
+                "category_id": suv_cat_id,
+                "seating_capacity": 6,
+                "fuel_type": "Diesel",
+                "insurance_expiry": (today + timedelta(days=7)).isoformat(),
+                "registration_validity": (today + timedelta(days=10)).isoformat(),
+                "permit_validity": (today + timedelta(days=14)).isoformat(),
+            },
+        )
+        self.assertEqual(vehicle.status_code, 201, vehicle.text)
+        vehicle_id = vehicle.json()["id"]
+        self.assertEqual(
+            set(vehicle.json()["alerts"]),
+            {"Insurance Expiring", "RC Expiring", "Permit Expiring"},
+        )
+        vehicle_image = self.client.post(
+            f"/api/transport/vehicles/{vehicle_id}/image",
+            headers=self.trn_headers,
+            files={"file": ("innova.png", VALID_PNG, "image/png")},
+        )
+        self.assertEqual(vehicle_image.status_code, 200, vehicle_image.text)
+
+        driver = self.client.post(
+            "/api/transport/drivers",
+            headers=self.trn_headers,
+            json={
+                "driver_name": "Suresh Naik",
+                "phone": "9822012345",
+                "licence_number": "GA01-2018-001234",
+                "licence_validity": (today + timedelta(days=7)).isoformat(),
+                "experience_years": 8,
+                "assigned_vehicle_id": vehicle_id,
+            },
+        )
+        self.assertEqual(driver.status_code, 201, driver.text)
+        driver_id = driver.json()["id"]
+        self.assertEqual(driver.json()["licence_alert"], "Licence Expiring Soon")
+        driver_image = self.client.post(
+            f"/api/transport/drivers/{driver_id}/image",
+            headers=self.trn_headers,
+            files={"file": ("suresh.png", VALID_PNG, "image/png")},
+        )
+        self.assertEqual(driver_image.status_code, 200, driver_image.text)
+
+        # A linked activity booking supplies its customer when the transport
+        # booking is created directly through the API without customer_id.
+        db = TestSession()
+        activity = Activity(
+            activity_code="TRN-LINK-01",
+            name="Coastal Kayaking",
+            category="Water Sports",
+            booking_type="session",
+            duration_minutes=60,
+            min_participants=1,
+            max_participants=10,
+            price_per_person=Decimal("120.00"),
+            status="Active",
+        )
+        db.add(activity)
+        db.flush()
+        activity_booking = ActivityBooking(
+            activity_id=activity.id,
+            customer_id=self.customer.id,
+            booking_date=today,
+            participant_count=2,
+            booking_type_snapshot="session",
+            activity_name_snapshot=activity.name,
+            pricing_method="per_person",
+            unit_price_snapshot=Decimal("120.00"),
+            total_amount=Decimal("240.00"),
+            status="Confirmed",
+        )
+        db.add(activity_booking)
+        db.commit()
+        activity_booking_id = activity_booking.id
+        db.close()
+
+        refs = self.client.get("/api/transport/integration-references", headers=self.trn_headers)
+        self.assertEqual(refs.status_code, 200, refs.text)
+        self.assertTrue(any(row["id"] == activity_booking_id for row in refs.json()["activity_bookings"]))
+        linked = self.client.post(
+            "/api/transport/bookings",
+            headers=self.trn_headers,
+            json={
+                "booking_type": "Activity Transfer",
+                "activity_booking_id": activity_booking_id,
+                "pickup_location": "Resort",
+                "drop_location": "Coastal Kayaking Point",
+                "pickup_date": tomorrow.isoformat(),
+                "pickup_time": "09:00",
+                "estimated_duration_minutes": 60,
+                "passenger_count": 2,
+                "base_price": "2400.00",
+                "vehicle_id": vehicle_id,
+                "driver_id": driver_id,
+            },
+        )
+        self.assertEqual(linked.status_code, 201, linked.text)
+        self.assertEqual(linked.json()["customer_id"], self.customer.id)
+        self.assertEqual(linked.json()["status"], "Assigned")
+        premature_invoice = self.client.post(
+            "/api/transport/invoices",
+            headers=self.trn_headers,
+            json={"booking_id": linked.json()["id"], "gst_rate": "5.00"},
+        )
+        self.assertEqual(premature_invoice.status_code, 409)
+
+        linked_id = linked.json()["id"]
+        for trip_status in ["Driver En Route", "Picked", "Completed"]:
+            status_res = self.client.patch(
+                f"/api/transport/bookings/{linked_id}/status",
+                headers=self.trn_headers,
+                json={"status": trip_status},
+            )
+            self.assertEqual(status_res.status_code, 200, status_res.text)
+            if trip_status in {"Driver En Route", "Picked"}:
+                self.assertEqual(
+                    self.client.get(f"/api/transport/vehicles/{vehicle_id}", headers=self.trn_headers).json()["status"],
+                    "On Trip",
+                )
+                driver_rows = self.client.get("/api/transport/drivers", headers=self.trn_headers).json()["items"]
+                self.assertEqual(next(row for row in driver_rows if row["id"] == driver_id)["availability_status"], "On Trip")
+        schedule = self.client.get(
+            "/api/transport/schedules",
+            headers=self.trn_headers,
+            params={"date_from": tomorrow.isoformat(), "date_to": tomorrow.isoformat()},
+        )
+        linked_schedule = next(row for row in schedule.json() if row["booking_id"] == linked_id)
+        self.assertEqual(linked_schedule["booking_status"], "Completed")
+        self.assertEqual(
+            self.client.get(f"/api/transport/vehicles/{vehicle_id}", headers=self.trn_headers).json()["status"],
+            "Available",
+        )
+
+        # All pricing models have deterministic booking-fare calculations.
+        pricing_cases = [
+            ("Flat", "1500.00", None, None, Decimal("1500.00")),
+            ("Per Km", "100.00", "24.00", None, Decimal("340.00")),
+            ("Per Hour", "100.00", None, "600.00", Decimal("1300.00")),
+            ("Hybrid", "100.00", "24.00", "600.00", Decimal("1540.00")),
+        ]
+        for index, (model, base, per_km, per_hour, expected) in enumerate(pricing_cases):
+            service_payload = {
+                "service_name": f"Acceptance {model} Service",
+                "service_code": f"TRN-PRICE-{index}",
+                "pricing_model": model,
+                "base_price": base,
+            }
+            if per_km is not None:
+                service_payload["price_per_km"] = per_km
+            if per_hour is not None:
+                service_payload["price_per_hour"] = per_hour
+            service = self.client.post("/api/transport/services", headers=self.trn_headers, json=service_payload)
+            self.assertEqual(service.status_code, 201, service.text)
+            price_booking = self.client.post(
+                "/api/transport/bookings",
+                headers=self.trn_headers,
+                json={
+                    "booking_type": "Local Travel",
+                    "customer_id": self.customer.id,
+                    "service_type_id": service.json()["id"],
+                    "pickup_location": "Resort",
+                    "drop_location": "Airport",
+                    "pickup_date": tomorrow.isoformat(),
+                    "pickup_time": f"{11 + (index * 2):02d}:00",
+                    "estimated_distance_km": "10.00",
+                    "estimated_duration_minutes": 120,
+                    "passenger_count": 1,
+                    "vehicle_id": vehicle_id,
+                    "driver_id": driver_id,
+                },
+            )
+            self.assertEqual(price_booking.status_code, 201, price_booking.text)
+            self.assertEqual(Decimal(price_booking.json()["total_amount"]), expected)
+
+        # The completed INR 2,400 booking is invoiced at the configured 5% GST rate.
+        invoice = self.client.post(
+            "/api/transport/invoices",
+            headers=self.trn_headers,
+            json={"booking_id": linked_id, "gst_rate": "5.00"},
+        )
+        self.assertEqual(invoice.status_code, 201, invoice.text)
+        self.assertEqual(Decimal(invoice.json()["gst_amount"]), Decimal("120.00"))
+        self.assertEqual(Decimal(invoice.json()["total_amount"]), Decimal("2520.00"))
+        wrong_amount = self.client.post(
+            f"/api/transport/invoices/{invoice.json()['id']}/payments",
+            headers=self.trn_headers,
+            json={"amount": "1000.00", "payment_method": "UPI", "payment_type": "Full"},
+        )
+        self.assertEqual(wrong_amount.status_code, 422)
+        paid = self.client.post(
+            f"/api/transport/invoices/{invoice.json()['id']}/payments",
+            headers=self.trn_headers,
+            json={"amount": "2520.00", "payment_method": "UPI", "payment_type": "Full"},
+        )
+        self.assertEqual(paid.status_code, 200, paid.text)
+        self.assertEqual(paid.json()["invoice"]["payment_status"], "Paid")
+        pdf = self.client.get(f"/api/transport/invoices/{invoice.json()['id']}/pdf", headers=self.trn_headers)
+        self.assertEqual(pdf.status_code, 200)
+        self.assertTrue(pdf.content.startswith(b"%PDF"))
+        invoice_detail = self.client.get(f"/api/transport/invoices/{invoice.json()['id']}", headers=self.trn_headers)
+        self.assertEqual(invoice_detail.status_code, 200)
+        self.assertEqual(invoice_detail.json()["vehicle_name"], "Innova Crysta")
+        self.assertEqual(invoice_detail.json()["driver_name"], "Suresh Naik")
+
+        reports_csv = self.client.get(
+            "/api/transport/reports/export",
+            headers=self.trn_headers,
+            params={"report_type": "revenue", "date_from": today.isoformat(), "date_to": today.isoformat()},
+        )
+        self.assertEqual(reports_csv.status_code, 200, reports_csv.text)
+        self.assertIn("text/csv", reports_csv.headers["content-type"])
+        revenue_report = self.client.get(
+            "/api/transport/reports",
+            headers=self.trn_headers,
+            params={"report_type": "revenue"},
+        )
+        self.assertGreaterEqual(Decimal(revenue_report.json()["summary"]["total_collected"]), Decimal("2520.00"))
+        fleet_report = self.client.get(
+            "/api/transport/reports",
+            headers=self.trn_headers,
+            params={"report_type": "vehicle_utilization", "date_from": tomorrow.isoformat(), "date_to": tomorrow.isoformat()},
+        )
+        self.assertTrue(any(row["completed_trips"] >= 1 for row in fleet_report.json()["items"]))
 
 
 if __name__ == "__main__":

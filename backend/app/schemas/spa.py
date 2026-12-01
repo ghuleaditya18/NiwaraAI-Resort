@@ -117,7 +117,7 @@ class SpaServiceResponse(SpaServiceBase):
 
 class SpaCustomerBase(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=150)
-    phone: str = Field(..., min_length=7, max_length=20)
+    phone: str = Field(..., min_length=10, max_length=20)
     email: str | None = Field(default=None, max_length=150)
     notes: str | None = Field(default=None, max_length=1000)
     is_active: bool = True
@@ -135,9 +135,11 @@ class SpaCustomerBase(BaseModel):
     def validate_phone(cls, v: str) -> str:
         trimmed = v.strip()
         digits = re.sub(r"\D", "", trimmed)
-        if len(digits) < 7:
-            raise ValueError("Phone number must contain at least 7 digits.")
-        return trimmed
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        if not re.fullmatch(r"[6-9]\d{9}", digits):
+            raise ValueError("Phone number must be a valid 10-digit mobile number starting with 6, 7, 8, or 9.")
+        return digits
 
     @field_validator("email")
     @classmethod
@@ -147,7 +149,8 @@ class SpaCustomerBase(BaseModel):
         trimmed = v.strip().lower()
         if not trimmed:
             return None
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", trimmed):
+        email_pattern = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}"
+        if ".." in trimmed or not re.fullmatch(email_pattern, trimmed):
             raise ValueError("Enter a valid email address.")
         return trimmed
 
@@ -158,7 +161,7 @@ class SpaCustomerCreate(SpaCustomerBase):
 
 class SpaCustomerUpdate(BaseModel):
     full_name: str | None = Field(default=None, min_length=2, max_length=150)
-    phone: str | None = Field(default=None, min_length=7, max_length=20)
+    phone: str | None = Field(default=None, min_length=10, max_length=20)
     email: str | None = Field(default=None, max_length=150)
     notes: str | None = Field(default=None, max_length=1000)
     is_active: bool | None = None
@@ -180,9 +183,11 @@ class SpaCustomerUpdate(BaseModel):
             return None
         trimmed = v.strip()
         digits = re.sub(r"\D", "", trimmed)
-        if len(digits) < 7:
-            raise ValueError("Phone number must contain at least 7 digits.")
-        return trimmed
+        if len(digits) == 12 and digits.startswith("91"):
+            digits = digits[2:]
+        if not re.fullmatch(r"[6-9]\d{9}", digits):
+            raise ValueError("Phone number must be a valid 10-digit mobile number starting with 6, 7, 8, or 9.")
+        return digits
 
     @field_validator("email")
     @classmethod
@@ -192,7 +197,8 @@ class SpaCustomerUpdate(BaseModel):
         trimmed = v.strip().lower()
         if not trimmed:
             return None
-        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", trimmed):
+        email_pattern = r"[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,}"
+        if ".." in trimmed or not re.fullmatch(email_pattern, trimmed):
             raise ValueError("Enter a valid email address.")
         return trimmed
 
@@ -242,6 +248,7 @@ class SpaStaffBase(BaseModel):
     designation: str = Field(..., min_length=2, max_length=100)
     phone: str = Field(..., min_length=7, max_length=20)
     email: str | None = Field(default=None, max_length=150)
+    category_ids: list[int] = Field(default_factory=list)
     specialization: str | None = Field(default=None, max_length=150)
     is_therapist: bool = True
     is_active: bool = True
@@ -294,6 +301,7 @@ class SpaStaffUpdate(BaseModel):
     designation: str | None = Field(default=None, min_length=2, max_length=100)
     phone: str | None = Field(default=None, min_length=7, max_length=20)
     email: str | None = Field(default=None, max_length=150)
+    category_ids: list[int] | None = None
     specialization: str | None = Field(default=None, max_length=150)
     is_therapist: bool | None = None
     is_active: bool | None = None
@@ -353,6 +361,8 @@ class SpaStaffResponse(SpaStaffBase):
     updated_at: datetime
     availabilities: list[SpaStaffAvailabilityResponse] = []
     active_booking_count: int = 0
+    specialization: str | None = None
+    specialization_categories: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ==========================================
@@ -362,15 +372,17 @@ class SpaStaffResponse(SpaStaffBase):
 class SpaBookingServiceItemInput(BaseModel):
     service_id: int
     quantity: int = Field(default=1, gt=0)
+    staff_id: int
+    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}(:\d{2})?$")
 
 
 class SpaBookingCreate(BaseModel):
     customer_id: int | None = None
     new_customer: SpaCustomerCreate | None = None
-    staff_id: int
+    staff_id: int | None = None
     booking_date: date
-    start_time: str = Field(..., pattern=r"^\d{2}:\d{2}(:\d{2})?$")
-    service_items: list[SpaBookingServiceItemInput] = Field(..., min_length=1)
+    start_time: str | None = Field(default=None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    service_items: list[SpaBookingServiceItemInput] = Field(..., min_length=1, max_length=3)
     notes: str | None = None
 
 
@@ -383,6 +395,7 @@ class SpaBookingRescheduleInput(BaseModel):
 class SpaBookingStatusUpdate(BaseModel):
     status: str
     note: str | None = None
+    early_start_approved: bool = False
 
 
 class SpaBookingServiceResponse(BaseModel):
@@ -391,6 +404,12 @@ class SpaBookingServiceResponse(BaseModel):
     id: int
     service_id: int
     service_name: str
+    staff_id: int | None = None
+    therapist_name: str | None = None
+    start_time: str | None = None
+    end_time: str | None = None
+    category_id: int
+    category_name: str
     unit_price: Decimal
     duration_minutes: int
     quantity: int
@@ -422,8 +441,11 @@ class SpaBookingResponse(BaseModel):
     booking_date: date
     start_time: str
     end_time: str
+    actual_start_at: datetime | None = None
+    actual_end_at: datetime | None = None
     status: str
     estimated_total: Decimal
+    discount_amount: Decimal = Decimal("0.00")
     notes: str | None
     created_at: datetime
     updated_at: datetime

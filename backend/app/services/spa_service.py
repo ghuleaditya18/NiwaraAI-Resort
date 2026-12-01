@@ -26,7 +26,7 @@ from reportlab.platypus import (
 
 from app.core.config import settings
 from app.core.branding import APP_NAME, MODULE_NAMES
-from app.core.date_utils import get_kolkata_now, get_kolkata_today
+from app.core.date_utils import KOLKATA_TZ, get_kolkata_now
 from app.models.spa import (
     SpaBooking,
     SpaBookingService,
@@ -126,15 +126,10 @@ def validate_therapist_availability_and_conflict(
     # 2. Past date / time check in Asia/Kolkata timezone
     kolkata_now = get_kolkata_now()
     kolkata_today = kolkata_now.date()
-    if booking_date < kolkata_today:
+    if booking_date <= kolkata_today:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot book an appointment for a past date."
-        )
-    if booking_date == kolkata_today and start_time <= kolkata_now.time():
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot book an appointment for a past time. Current time is {kolkata_now.strftime('%H:%M')}."
+            detail="Spa appointments must be booked for tomorrow or a later date."
         )
 
     # 3. Check weekly working availability if schedule is configured
@@ -166,28 +161,60 @@ def validate_therapist_availability_and_conflict(
     buffer_min = getattr(settings, "SPA_THERAPY_BUFFER_MINUTES", 15)
     new_reserved_end = add_minutes_to_time(end_time, buffer_min)
 
-    conflict_query = (
-        db.query(SpaBooking)
-        .filter(
-            SpaBooking.staff_id == staff_id,
-            SpaBooking.booking_date == booking_date,
-            SpaBooking.status.notin_([SpaBookingStatus.CANCELLED.value, SpaBookingStatus.NO_SHOW.value]),
-        )
+    conflict_query = db.query(SpaBooking).filter(
+        SpaBooking.booking_date == booking_date,
+        SpaBooking.status.notin_([SpaBookingStatus.CANCELLED.value, SpaBookingStatus.NO_SHOW.value]),
     )
-
     if exclude_booking_id is not None:
         conflict_query = conflict_query.filter(SpaBooking.id != exclude_booking_id)
-
     active_bookings = conflict_query.all()
     for b in active_bookings:
-        b_reserved_end = add_minutes_to_time(b.end_time, buffer_min)
-        if start_time < b_reserved_end and new_reserved_end > b.start_time:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Scheduling conflict: The selected time slot is no longer available. Please select another time."
-            )
+        assigned_lines = [line for line in b.booking_services if line.staff_id is not None]
+        if assigned_lines:
+            existing_intervals = [
+                (line.start_time or b.start_time, line.end_time or b.end_time)
+                for line in assigned_lines
+                if line.staff_id == staff_id
+            ]
+        elif b.staff_id == staff_id:
+            existing_intervals = [(b.start_time, b.end_time)]
+        else:
+            existing_intervals = []
+        for existing_start, existing_end in existing_intervals:
+            existing_reserved_end = add_minutes_to_time(existing_end, buffer_min)
+            if start_time < existing_reserved_end and new_reserved_end > existing_start:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Scheduling conflict: The selected time slot is no longer available. Please select another time."
+                )
 
     return staff
+
+
+def validate_therapist_service_categories(
+    db: Session,
+    staff: SpaStaff,
+    service_ids: list[int],
+) -> None:
+    if not service_ids:
+        return
+    services = db.query(SpaService).filter(SpaService.id.in_(set(service_ids))).all()
+    requested_categories = {service.category_id for service in services}
+    therapist_categories = {category.id for category in staff.service_categories}
+    if requested_categories.issubset(therapist_categories):
+        return
+    missing_categories = sorted(
+        service.category.name
+        for service in services
+        if service.category_id not in therapist_categories and service.category
+    )
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=(
+            f"{staff.full_name} is not assigned to these treatment categories: "
+            f"{', '.join(missing_categories)}."
+        ),
+    )
 
 
 def generate_available_slots(
@@ -214,11 +241,17 @@ def generate_available_slots(
     # 1. Determine total duration
     if service_items:
         duration, _, _ = calculate_services_duration_and_total(db, service_items)
+        validate_therapist_service_categories(
+            db, staff, [int(item["service_id"]) for item in service_items]
+        )
     elif total_duration_minutes and total_duration_minutes > 0:
         duration = total_duration_minutes
     elif exclude_booking_id:
         existing = db.get(SpaBooking, exclude_booking_id)
         if existing and existing.booking_services:
+            validate_therapist_service_categories(
+                db, staff, [item.service_id for item in existing.booking_services]
+            )
             duration = sum(bs.duration_minutes * bs.quantity for bs in existing.booking_services)
         else:
             duration = 30
@@ -264,12 +297,8 @@ def generate_available_slots(
     # 4. Past time in Asia/Kolkata
     kolkata_now = get_kolkata_now()
     kolkata_today = kolkata_now.date()
-    current_time = kolkata_now.time()
 
-    is_past_date = booking_date < kolkata_today
-    is_today = booking_date == kolkata_today
-
-    if is_past_date:
+    if booking_date <= kolkata_today:
         return {
             "booking_date": booking_date,
             "staff_id": staff_id,
@@ -315,10 +344,6 @@ def generate_available_slots(
     for cand_start in FIXED_SLOT_STARTS:
         cand_end = add_minutes_to_time(cand_start, duration)
         cand_reserved_end = add_minutes_to_time(cand_end, buffer_min)
-
-        # Exclude past times if today
-        if is_today and cand_start <= current_time:
-            continue
 
         # Check therapist availability windows
         in_window = any(
@@ -425,22 +450,44 @@ def create_booking_record(
     db: Session,
     customer_id: int | None,
     new_customer_data: dict | None,
-    staff_id: int,
+    staff_id: int | None,
     booking_date: date,
-    start_time_str: str,
+    start_time_str: str | None,
     service_items: list[dict],
     notes: str | None,
     created_by_user_id: int | None,
 ) -> SpaBooking:
-    # Row-level lock on therapist to guarantee concurrency safety
-    staff_q = db.query(SpaStaff).filter(SpaStaff.id == staff_id)
+    if not service_items or len(service_items) > 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A booking must include between one and three treatments.",
+        )
+    service_ids = [int(item["service_id"]) for item in service_items]
+    if len(set(service_ids)) != len(service_ids):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Each treatment can only be selected once per booking.",
+        )
+
+    therapist_ids = sorted({int(item["staff_id"]) for item in service_items if item.get("staff_id")})
+    if len(therapist_ids) != len({item.get("staff_id") for item in service_items}):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Select a therapist for every treatment.",
+        )
+    if staff_id is not None and staff_id not in therapist_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Primary therapist must be assigned to a treatment.")
+
+    # Lock all assigned therapists in a stable order to prevent concurrent double booking.
+    staff_q = db.query(SpaStaff).filter(SpaStaff.id.in_(therapist_ids))
     if db.bind and db.bind.dialect.name == "postgresql":
         staff_q = staff_q.with_for_update()
-    locked_staff = staff_q.first()
-    if not locked_staff:
+    locked_staff = staff_q.all()
+    staff_by_id = {person.id: person for person in locked_staff}
+    if len(staff_by_id) != len(therapist_ids):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="Staff member not found."
+            detail="One or more assigned therapists were not found."
         )
 
     # 1. Resolve or create customer
@@ -468,31 +515,54 @@ def create_booking_record(
                 detail="Customer not found."
             )
 
-    # 2. Calculate duration and end time
-    start_time = parse_time_string(start_time_str)
-    total_duration, estimated_total, service_snapshots = calculate_services_duration_and_total(
+    # 2. Resolve each treatment's therapist and appointment window.
+    total_duration, subtotal, service_snapshots = calculate_services_duration_and_total(
         db, service_items
     )
+    service_windows = []
+    for item, snapshot in zip(service_items, service_snapshots):
+        assigned_staff_id = int(item["staff_id"])
+        therapist = staff_by_id[assigned_staff_id]
+        validate_therapist_service_categories(db, therapist, [snapshot["service_id"]])
+        service_start = parse_time_string(item["start_time"])
+        service_end = seconds_to_time(
+            time_to_seconds(service_start) + snapshot["duration_minutes"] * snapshot["quantity"] * 60
+        )
+        validate_therapist_availability_and_conflict(
+            db, assigned_staff_id, booking_date, service_start, service_end
+        )
+        snapshot["staff_id"] = assigned_staff_id
+        snapshot["start_time"] = service_start
+        snapshot["end_time"] = service_end
+        service_windows.append((service_start, service_end, assigned_staff_id, snapshot["service_name"]))
 
-    start_sec = time_to_seconds(start_time)
-    end_sec = start_sec + (total_duration * 60)
-    end_time = seconds_to_time(end_sec)
+    # A guest cannot receive two treatments at once, even when separate therapists are assigned.
+    service_windows.sort(key=lambda item: item[0])
+    for previous, current in zip(service_windows, service_windows[1:]):
+        if current[0] < previous[1]:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"{current[3]} overlaps the previous treatment. Choose a later available time.",
+            )
 
-    # 3. Check therapist availability & conflicts
-    validate_therapist_availability_and_conflict(
-        db, staff_id, booking_date, start_time, end_time
-    )
+    start_time = service_windows[0][0]
+    end_time = max(window[1] for window in service_windows)
+    primary_staff_id = service_windows[0][2]
+    discount_rate = {2: Decimal("0.10"), 3: Decimal("0.20")}.get(len(service_snapshots), Decimal("0"))
+    discount_amount = (subtotal * discount_rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    estimated_total = subtotal - discount_amount
 
     # 4. Create booking
     booking = SpaBooking(
         booking_number=generate_spa_booking_number(),
         customer_id=customer_id,
-        staff_id=staff_id,
+        staff_id=primary_staff_id,
         booking_date=booking_date,
         start_time=start_time,
         end_time=end_time,
         status=SpaBookingStatus.BOOKED.value,
         estimated_total=estimated_total,
+        discount_amount=discount_amount,
         notes=notes,
         created_by=created_by_user_id,
     )
@@ -504,11 +574,14 @@ def create_booking_record(
         b_service = SpaBookingService(
             booking_id=booking.id,
             service_id=snap["service_id"],
+            staff_id=snap["staff_id"],
             service_name=snap["service_name"],
             unit_price=snap["unit_price"],
             duration_minutes=snap["duration_minutes"],
             quantity=snap["quantity"],
             subtotal=snap["subtotal"],
+            start_time=snap["start_time"],
+            end_time=snap["end_time"],
         )
         db.add(b_service)
 
@@ -566,6 +639,7 @@ def transition_booking_status(
     new_status_raw: str,
     changed_by_user_id: int | None,
     note: str | None = None,
+    early_start_approved: bool = False,
 ) -> SpaBooking:
     booking = db.get(SpaBooking, booking_id)
     if not booking:
@@ -601,14 +675,117 @@ def transition_booking_status(
             )
         )
 
+    now = get_kolkata_now()
+    if match_status == SpaBookingStatus.IN_PROGRESS.value:
+        today = now.date()
+        if booking.booking_date != today:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Therapy can only start on its scheduled date."
+                    if booking.booking_date > today
+                    else "A past appointment cannot be started as an active therapy session."
+                ),
+            )
+
+        scheduled_start = datetime.combine(booking.booking_date, booking.start_time)
+        actual_start = now.replace(tzinfo=None)
+        if actual_start < scheduled_start:
+            if not early_start_approved:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Therapist approval is required to start therapy before its scheduled time.",
+                )
+
+            duration_minutes = sum(
+                item.duration_minutes * item.quantity for item in booking.booking_services
+            )
+            if duration_minutes <= 0:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Cannot start early because this booking has no valid treatment duration.",
+                )
+            actual_end = actual_start + timedelta(minutes=duration_minutes)
+            actual_start_time = now.time().replace(tzinfo=None)
+            actual_end_time = actual_end.time()
+            spa_open = parse_time_string(settings.SPA_OPENING_TIME)
+            spa_close = parse_time_string(settings.SPA_CLOSING_TIME)
+            if actual_start_time < spa_open or actual_end_time > spa_close:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="The early session must fit within Spa operating hours.",
+                )
+            therapist_availability = (
+                db.query(SpaStaffAvailability)
+                .filter(
+                    SpaStaffAvailability.staff_id == booking.staff_id,
+                    SpaStaffAvailability.day_of_week == booking.booking_date.weekday(),
+                )
+                .all()
+            )
+            if therapist_availability and not any(
+                slot.is_available
+                and slot.start_time <= actual_start_time
+                and slot.end_time >= actual_end_time
+                for slot in therapist_availability
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="The therapist is not scheduled for the complete early session window.",
+                )
+            buffer_min = getattr(settings, "SPA_THERAPY_BUFFER_MINUTES", 15)
+            occupied_end = actual_end + timedelta(minutes=buffer_min)
+            other_bookings = (
+                db.query(SpaBooking)
+                .filter(
+                    SpaBooking.staff_id == booking.staff_id,
+                    SpaBooking.booking_date == booking.booking_date,
+                    SpaBooking.id != booking.id,
+                    SpaBooking.status.notin_([
+                        SpaBookingStatus.CANCELLED.value,
+                        SpaBookingStatus.NO_SHOW.value,
+                    ]),
+                )
+                .all()
+            )
+            for other in other_bookings:
+                other_start = other.start_time
+                other_end = other.end_time
+                if other.status in {SpaBookingStatus.IN_PROGRESS.value, SpaBookingStatus.CHECKED_IN.value} and other.actual_start_at:
+                    other_started_at = other.actual_start_at
+                    if other_started_at.tzinfo is None:
+                        other_started_at = other_started_at.replace(tzinfo=KOLKATA_TZ)
+                    other_start = other_started_at.astimezone(KOLKATA_TZ).time().replace(tzinfo=None)
+                    other_duration = sum(
+                        item.duration_minutes * item.quantity for item in other.booking_services
+                    )
+                    if other_duration > 0:
+                        other_end = (datetime.combine(booking.booking_date, other_start) + timedelta(minutes=other_duration)).time()
+                other_reserved_end = datetime.combine(booking.booking_date, other_end) + timedelta(minutes=buffer_min)
+                other_reserved_start = datetime.combine(booking.booking_date, other_start)
+                if actual_start < other_reserved_end and occupied_end > other_reserved_start:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=f"Therapist {booking.therapist.full_name} has another appointment during the early start window.",
+                    )
+
+        booking.actual_start_at = now
+
     if match_status == SpaBookingStatus.COMPLETED.value:
-        scheduled_end = datetime.combine(booking.booking_date, booking.end_time)
-        if get_kolkata_now().replace(tzinfo=None) < scheduled_end:
+        if booking.actual_start_at:
+            duration_minutes = sum(
+                item.duration_minutes * item.quantity for item in booking.booking_services
+            )
+            session_end = booking.actual_start_at + timedelta(minutes=duration_minutes)
+            scheduled_end = session_end.astimezone(KOLKATA_TZ).replace(tzinfo=None)
+        else:
+            scheduled_end = datetime.combine(booking.booking_date, booking.end_time)
+        if now.replace(tzinfo=None) < scheduled_end:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=(
                     "Therapy session has not ended yet. You can mark it complete after "
-                    f"{booking.end_time.strftime('%I:%M %p')} on {booking.booking_date.isoformat()}."
+                    f"{scheduled_end.strftime('%I:%M %p')} on {booking.booking_date.isoformat()}."
                 ),
             )
 
@@ -671,6 +848,9 @@ def reschedule_booking(
 
     # Calculate total duration from existing snapshotted booking services
     total_duration = sum(bs.duration_minutes * bs.quantity for bs in booking.booking_services)
+    validate_therapist_service_categories(
+        db, locked_staff, [item.service_id for item in booking.booking_services]
+    )
     if total_duration <= 0:
         total_duration = 30  # fallback
 
@@ -687,6 +867,21 @@ def reschedule_booking(
         end_time=new_end_time,
         exclude_booking_id=booking.id,
     )
+
+    # Rescheduling a bundle moves its treatments as one contiguous appointment
+    # and assigns each line to the therapist selected in the reschedule form.
+    # The therapist must cover every treatment category (validated above).
+    cursor = start_sec
+    ordered_services = sorted(
+        booking.booking_services,
+        key=lambda item: (item.start_time or booking.start_time, item.id),
+    )
+    for item in ordered_services:
+        item_duration = item.duration_minutes * item.quantity
+        item.start_time = seconds_to_time(cursor)
+        cursor += item_duration * 60
+        item.end_time = seconds_to_time(cursor)
+        item.staff_id = staff_id
 
     prev_info = f"{booking.booking_date} {booking.start_time.strftime('%H:%M')}"
     booking.booking_date = new_date
@@ -943,7 +1138,8 @@ def generate_spa_invoice(
     else:
         tax_rate = Decimal(str(tax_rate))
 
-    discount_amount = Decimal(str(discount_amount or 0))
+    requested_discount = Decimal(str(discount_amount or 0))
+    discount_amount = max(requested_discount, Decimal(str(booking.discount_amount or 0)))
 
     tax_multiplier = tax_rate / Decimal("100")
     tax_amount = (subtotal * tax_multiplier).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

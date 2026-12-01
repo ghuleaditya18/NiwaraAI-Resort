@@ -15,6 +15,7 @@ import datetime
 import hashlib
 import io
 import math
+import re
 import secrets
 from decimal import Decimal
 from typing import Any
@@ -73,6 +74,7 @@ from app.schemas.activities import (
 from app.services.activities_service import (
     ACTIVITY_CATEGORY_CONFIG,
     PAYMENT_METHOD_ENUM_MAP,
+    reconcile_due_activity_bookings,
     generate_activity_invoice_pdf,
     money,
     sync_activity_invoice_financials,
@@ -382,6 +384,7 @@ def get_dashboard(
     db: Session = Depends(get_db),
 ):
     today = get_kolkata_today()
+    lifecycle = reconcile_due_activity_bookings(db)
 
     total_activities = db.scalar(
         select(func.count(Activity.id)).where(
@@ -483,7 +486,9 @@ def get_dashboard(
     }
 
     # Operational alerts shared with Header Notification Bar & Dashboard
-    alerts, todays_sess_rows = _compute_activity_alerts(db, today=today)
+    alerts, todays_sess_rows = _compute_activity_alerts(
+        db, today=today, completion_due=lifecycle["completion_due"]
+    )
 
     todays_sessions = [_enrich_session(s, db) for s in todays_sess_rows[:100]]
 
@@ -513,7 +518,12 @@ def get_dashboard(
     }
 
 
-def _compute_activity_alerts(db: Session, *, today: datetime.date | None = None) -> tuple[list[dict], list[ActivitySession]]:
+def _compute_activity_alerts(
+    db: Session,
+    *,
+    today: datetime.date | None = None,
+    completion_due: int = 0,
+) -> tuple[list[dict], list[ActivitySession]]:
     if today is None:
         today = get_kolkata_today()
 
@@ -589,6 +599,15 @@ def _compute_activity_alerts(db: Session, *, today: datetime.date | None = None)
             "route": "/activities/bookings?status=Pending",
         })
 
+    if completion_due > 0:
+        alerts.append({
+            "id": "activity_completion_due",
+            "severity": "warning",
+            "title": f"{completion_due} activity booking(s) need completion review",
+            "message": "The scheduled activity time has ended. Confirm payment and required waivers, review attendance, then complete the booking.",
+            "route": "/activities/bookings?status=Confirmed",
+        })
+
     unsigned_waivers = db.scalar(
         select(func.count(ActivityParticipant.id))
         .join(ActivityBooking, ActivityParticipant.booking_id == ActivityBooking.id)
@@ -637,7 +656,8 @@ def get_activity_notifications(
     db: Session = Depends(get_db),
 ):
     """Live actionable operational notifications for the top-right header notification bar."""
-    alerts, _ = _compute_activity_alerts(db)
+    lifecycle = reconcile_due_activity_bookings(db)
+    alerts, _ = _compute_activity_alerts(db, completion_due=lifecycle["completion_due"])
     return {"unread_count": len(alerts), "items": alerts}
 
 
@@ -681,6 +701,38 @@ def list_activities(
     items = [_serialize_activity(a, db, include_children=True) for a in rows]
     total_pages = max(1, math.ceil(total / page_size))
     return {"total": total, "page": page, "page_size": page_size, "total_pages": total_pages, "items": items}
+
+
+@router.get("/activities/code-suggestion")
+def suggest_activity_code(
+    name: str = Query(..., min_length=1, max_length=200),
+    current_user: User = Depends(require_activity_context),
+    db: Session = Depends(get_db),
+):
+    """Suggest a readable, sequential code for a new activity name."""
+    words = [word for word in re.findall(r"[A-Za-z0-9]+", name.upper()) if word]
+    if not words:
+        raise HTTPException(status_code=422, detail="Enter an activity name to generate its code.")
+
+    keyword = words[-1]
+    # Use the first two characters and the next consonant for a short mnemonic:
+    # BOATING -> BOT, TREKKING -> TRK, YOGA -> YOG.
+    consonant = next((char for char in keyword[2:] if char.isalpha() and char not in "AEIOU"), "")
+    short_code = f"{keyword[:2]}{consonant or keyword[2:3]}"[:3].ljust(3, "X")
+    code_prefix = f"ACT-{short_code}"
+    matching_codes = db.scalars(
+        select(Activity.activity_code).where(
+            Activity.business_context == BUSINESS_CONTEXT,
+            Activity.is_deleted.is_(False),
+            Activity.activity_code.ilike(f"{code_prefix}-%"),
+        )
+    ).all()
+    sequence = 1
+    for existing_code in matching_codes:
+        parts = str(existing_code).upper().split("-")
+        if len(parts) == 3 and parts[:2] == ["ACT", short_code] and parts[2].isdigit():
+            sequence = max(sequence, int(parts[2]) + 1)
+    return {"activity_code": f"{code_prefix}-{sequence:03d}"}
 
 
 @router.get("/activities/{activity_id}")
@@ -1461,6 +1513,38 @@ def update_session(
     )
     new_status = data.status if data.status else s.status
 
+    if new_status == "In Progress" and s.status != "In Progress":
+        active_bookings = db.scalars(
+            select(ActivityBooking).where(
+                ActivityBooking.session_id == session_id,
+                ActivityBooking.status.in_(["Pending", "Confirmed"]),
+                ActivityBooking.is_deleted.is_(False),
+            )
+        ).all()
+        pending = [booking for booking in active_bookings if booking.status == "Pending"]
+        if pending:
+            raise HTTPException(
+                status_code=409,
+                detail="Confirm or cancel all pending bookings before starting this activity session.",
+            )
+        unpaid = []
+        for booking in active_bookings:
+            if money(booking.total_amount) <= Decimal("0.00"):
+                continue
+            invoice = db.scalar(
+                select(Invoice).where(
+                    Invoice.source_module == BUSINESS_CONTEXT,
+                    Invoice.source_reference_id == booking.id,
+                )
+            )
+            if not invoice or invoice.payment_status != PaymentStatus.PAID:
+                unpaid.append(booking.booking_number)
+        if unpaid:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Collect full payment before starting this activity session. Unpaid bookings: {', '.join(unpaid)}.",
+            )
+
     if new_end <= new_start:
         raise HTTPException(status_code=422, detail="end_time must be after start_time.")
 
@@ -1592,6 +1676,7 @@ def list_bookings(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
+    reconcile_due_activity_bookings(db)
     q = (
         select(ActivityBooking)
         .outerjoin(Customer, ActivityBooking.customer_id == Customer.id)
@@ -1647,6 +1732,7 @@ def get_booking(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
+    reconcile_due_activity_bookings(db)
     b = db.execute(
         select(ActivityBooking)
         .where(ActivityBooking.id == booking_id, ActivityBooking.business_context == BUSINESS_CONTEXT)
@@ -1663,6 +1749,10 @@ def create_booking(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
+    now = get_kolkata_now()
+    if data.booking_date < now.date():
+        raise HTTPException(status_code=422, detail="Bookings cannot be created for a past date.")
+
     # Load activity
     activity = db.scalar(
         select(Activity).where(
@@ -1676,7 +1766,10 @@ def create_booking(
         raise HTTPException(status_code=404, detail="Active activity not found")
 
     # Validate customer
-    customer = db.get(Customer, data.customer_id)
+    customer = db.query(Customer).filter(
+        Customer.id == data.customer_id,
+        Customer.is_deleted.is_(False),
+    ).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
 
@@ -1711,6 +1804,11 @@ def create_booking(
             raise HTTPException(status_code=422, detail="Session does not belong to the selected activity.")
         if session.status not in ("Scheduled", "In Progress"):
             raise HTTPException(status_code=422, detail=f"Session is not available (status: {session.status}).")
+        session_starts_at = datetime.datetime.combine(session.session_date, session.start_time).replace(
+            tzinfo=now.tzinfo
+        )
+        if session_starts_at <= now:
+            raise HTTPException(status_code=422, detail="This activity session has already started or passed.")
 
         seats_booked = db.scalar(
             select(func.coalesce(func.sum(ActivityBooking.participant_count), 0)).where(
@@ -1739,6 +1837,9 @@ def create_booking(
 
         start_t = _parse_time(data.slot_start_time)
         end_t = _parse_time(data.slot_end_time)
+        slot_starts_at = datetime.datetime.combine(data.slot_date, start_t).replace(tzinfo=now.tzinfo)
+        if slot_starts_at <= now:
+            raise HTTPException(status_code=422, detail="Activity time slots cannot be booked in the past.")
         if end_t <= start_t:
             raise HTTPException(status_code=422, detail="slot_end_time must be after slot_start_time.")
 
@@ -1875,6 +1976,7 @@ def update_booking_status(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
+    reconcile_due_activity_bookings(db)
     b = db.scalar(
         select(ActivityBooking).where(
             ActivityBooking.id == booking_id, ActivityBooking.business_context == BUSINESS_CONTEXT
@@ -1892,6 +1994,19 @@ def update_booking_status(
 
     # Waiver check before completing
     if data.status == "Completed":
+        invoice = db.scalar(
+            select(Invoice).where(
+                Invoice.source_module == BUSINESS_CONTEXT,
+                Invoice.source_reference_id == booking_id,
+            )
+        )
+        if money(b.total_amount) > Decimal("0.00") and (
+            not invoice or invoice.payment_status != PaymentStatus.PAID
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Collect full payment and generate a paid invoice before completing this activity booking.",
+            )
         activity = db.get(Activity, b.activity_id)
         if activity and activity.requires_waiver:
             unsigned = db.scalar(
@@ -2256,7 +2371,7 @@ def list_customers(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
-    q = select(Customer)
+    q = select(Customer).where(Customer.is_deleted.is_(False))
     if search:
         like = f"%{search}%"
         q = q.where(or_(Customer.full_name.ilike(like), Customer.phone.ilike(like), Customer.email.ilike(like)))
@@ -2304,7 +2419,7 @@ def get_customer(
     current_user: User = Depends(require_activity_context),
     db: Session = Depends(get_db),
 ):
-    c = db.get(Customer, customer_id)
+    c = db.query(Customer).filter(Customer.id == customer_id, Customer.is_deleted.is_(False)).first()
     if not c:
         raise HTTPException(status_code=404, detail="Customer not found")
     bookings = db.execute(
@@ -2433,6 +2548,15 @@ def bulk_delete_customers(
 def _serialize_activity_invoice(inv: Invoice, db: Session) -> dict:
     customer = db.get(Customer, inv.customer_id) if inv.customer_id else None
     booking = db.get(ActivityBooking, inv.source_reference_id) if inv.source_reference_id else None
+    session = db.get(ActivitySession, booking.session_id) if booking and booking.session_id else None
+    resource = db.get(ActivityResource, booking.resource_id) if booking and booking.resource_id else None
+    activity_date = (booking.slot_date or booking.booking_date) if booking else None
+    activity_start_time = _serialize_time(booking.slot_start_time) if booking else None
+    activity_end_time = _serialize_time(booking.slot_end_time) if booking else None
+    if session:
+        activity_date = session.session_date
+        activity_start_time = _serialize_time(session.start_time)
+        activity_end_time = _serialize_time(session.end_time)
     payments = db.execute(
         select(Payment).where(Payment.invoice_id == inv.id, Payment.source_module == BUSINESS_CONTEXT).order_by(Payment.created_at)
     ).scalars().all()
@@ -2447,6 +2571,12 @@ def _serialize_activity_invoice(inv: Invoice, db: Session) -> dict:
         "booking_status": booking.status if booking else None,
         "activity_name": booking.activity_name_snapshot if booking else None,
         "booking_type": booking.booking_type_snapshot if booking else None,
+        "activity_date": activity_date,
+        "activity_start_time": activity_start_time,
+        "activity_end_time": activity_end_time,
+        "resource_name": resource.name if resource else None,
+        "participant_count": booking.participant_count if booking else 0,
+        "pricing_method": booking.pricing_method if booking else None,
         "customer_id": inv.customer_id,
         "customer_name": customer.full_name if customer else "",
         "customer_phone": customer.phone if customer else None,
@@ -2570,6 +2700,8 @@ def create_invoice(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status != "Confirmed":
+        raise HTTPException(status_code=409, detail="Confirm the booking before generating its invoice.")
 
     existing = db.scalar(
         select(Invoice).where(
@@ -2673,11 +2805,21 @@ def record_payment(
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
 
+    booking = db.scalar(
+        select(ActivityBooking).where(
+            ActivityBooking.id == inv.source_reference_id,
+            ActivityBooking.business_context == BUSINESS_CONTEXT,
+        )
+    )
+    if not booking or booking.status != "Confirmed":
+        raise HTTPException(status_code=409, detail="Payment can only be collected for a confirmed activity booking.")
+    if data.payment_type != "Full":
+        raise HTTPException(status_code=422, detail="Activity bookings require one full payment; installments are not supported.")
     amt = money(data.amount)
     if amt <= 0:
         raise HTTPException(status_code=422, detail="Payment amount must be positive.")
-    if amt > money(inv.balance_due):
-        raise HTTPException(status_code=422, detail=f"Payment amount exceeds balance due: ₹{inv.balance_due}")
+    if amt != money(inv.balance_due):
+        raise HTTPException(status_code=422, detail=f"Collect the full outstanding balance in one payment: ₹{inv.balance_due}")
 
     pm = PAYMENT_METHOD_ENUM_MAP.get(data.payment_method)
     if pm is None:

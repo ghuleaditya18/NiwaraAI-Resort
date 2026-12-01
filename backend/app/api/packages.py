@@ -22,6 +22,7 @@ from app.models.packages import (
     PackageBookingHistory,
     PackageBookingItem,
     PackageBookingStatus,
+    PackageCategory,
     PackageItem,
     PackageMedia,
     PackageStatus,
@@ -577,7 +578,7 @@ def list_packages(
     if status_filter and status_filter.strip():
         q = q.filter(Package.status == status_filter.strip())
     if seasonal_only:
-        q = q.filter(or_(Package.is_seasonal_offer.is_(True), Package.category == "Seasonal"))
+        q = q.filter(Package.is_seasonal_offer.is_(True))
     if search and search.strip():
         pattern = f"%{search.strip()}%"
         q = q.filter(
@@ -689,6 +690,8 @@ def update_package(
     pkg = _get_package_or_404(db, package_id)
     updates = data.model_dump(exclude_unset=True)
     updates.pop("package_code", None)
+    if updates.get("category", pkg.category) == PackageCategory.SEASONAL.value:
+        updates["is_seasonal_offer"] = True
 
     new_min = updates.get("min_guests", pkg.min_guests)
     new_max = updates.get("max_guests", pkg.max_guests)
@@ -1211,7 +1214,10 @@ def create_booking(
     sync_expired_packages(db)
     pkg = _get_package_or_404(db, data.package_id)
 
-    customer = db.get(Customer, data.customer_id)
+    customer = db.query(Customer).filter(
+        Customer.id == data.customer_id,
+        Customer.is_deleted.is_(False),
+    ).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found.")
 
@@ -1406,7 +1412,7 @@ def list_packages_customers(
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
-    q = db.query(Customer)
+    q = db.query(Customer).filter(Customer.is_deleted.is_(False))
     if search and search.strip():
         pattern = f"%{search.strip()}%"
         q = q.filter(
@@ -1450,7 +1456,10 @@ def list_packages_customers(
 
 @router.post("/customers", response_model=CustomerResponse, status_code=status.HTTP_201_CREATED)
 def create_packages_customer(data: CustomerCreate, db: Session = Depends(get_db)):
-    existing = db.query(Customer).filter(Customer.phone == data.phone).first()
+    existing = db.query(Customer).filter(
+        Customer.phone == data.phone,
+        Customer.is_deleted.is_(False),
+    ).first()
     if existing:
         raise HTTPException(
             status_code=409,
@@ -1474,7 +1483,7 @@ def create_packages_customer(data: CustomerCreate, db: Session = Depends(get_db)
 
 @router.get("/customers/{customer_id}")
 def get_packages_customer_detail(customer_id: int, db: Session = Depends(get_db)):
-    cust = db.get(Customer, customer_id)
+    cust = db.query(Customer).filter(Customer.id == customer_id, Customer.is_deleted.is_(False)).first()
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found.")
     bookings = (
@@ -1502,7 +1511,7 @@ def update_packages_customer(
     data: CustomerUpdate,
     db: Session = Depends(get_db),
 ):
-    cust = db.get(Customer, customer_id)
+    cust = db.query(Customer).filter(Customer.id == customer_id, Customer.is_deleted.is_(False)).first()
     if not cust:
         raise HTTPException(status_code=404, detail="Customer not found.")
     updates = data.model_dump(exclude_unset=True)
@@ -1964,6 +1973,7 @@ def packages_reports(
 
 @router.get("/reports/export")
 def export_packages_report_csv(
+    report_type: str = Query(default="bookings"),
     start_date: date | None = None,
     end_date: date | None = None,
     package_id: int | None = None,
@@ -1972,6 +1982,14 @@ def export_packages_report_csv(
     search: str = "",
     db: Session = Depends(get_db),
 ):
+    rtype = (report_type or "bookings").strip().lower()
+    valid_types = {"bookings", "categories", "revenue", "popular", "status", "cancellations", "outstanding"}
+    if rtype not in valid_types:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported report_type '{report_type}'. Expected one of: {', '.join(sorted(valid_types))}.",
+        )
+
     report = packages_reports(
         start_date=start_date,
         end_date=end_date,
@@ -1980,55 +1998,123 @@ def export_packages_report_csv(
         status_filter=status_filter,
         search=search,
         page=1,
-        page_size=100,
+        page_size=1000,
         db=db,
     )
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(
-        [
-            "Booking Number",
-            "Package Code",
-            "Package Name",
-            "Category",
-            "Customer",
-            "Phone",
-            "Booking Date",
-            "Start Date",
-            "End Date",
-            "Guests",
-            "Pricing Type",
-            "Total Amount",
-            "Status",
-            "Invoice Number",
-            "Paid",
-            "Balance Due",
-        ]
-    )
-    for row in report["booking_report"]["items"]:
-        writer.writerow(
-            [
+
+    if rtype == "categories":
+        writer.writerow(["Category", "Bookings", "Guests", "Sales Amount (INR)"])
+        for row in report.get("category_sales") or []:
+            writer.writerow([row["category"], row["bookings"], row["guests"], row["sales_amount"]])
+    elif rtype == "revenue":
+        rev = report.get("revenue_report") or {}
+        writer.writerow(["Category", "Metric", "Amount (INR)"])
+        writer.writerow(["Summary", "Total Booked Value", rev.get("total_booked_value", "0.00")])
+        writer.writerow(["Summary", "Total Invoiced", rev.get("total_invoiced", "0.00")])
+        writer.writerow(["Summary", "Total GST", rev.get("total_gst", "0.00")])
+        writer.writerow(["Summary", "Net Collected", rev.get("net_collected", "0.00")])
+        writer.writerow(["Summary", "Outstanding Balance", rev.get("outstanding_balance", "0.00")])
+        for m in rev.get("by_payment_method") or []:
+            writer.writerow(["Payment Method", m["method"], m["amount"]])
+    elif rtype == "popular":
+        writer.writerow(["Package Code", "Package Name", "Category", "Bookings", "Guests", "Sales Amount (INR)"])
+        for row in report.get("popular_packages") or []:
+            writer.writerow([
+                row["package_code"],
+                row["package_name"],
+                row["category"],
+                row["bookings"],
+                row["guests"],
+                row["sales_amount"],
+            ])
+    elif rtype == "status":
+        writer.writerow(["Package Code", "Package Name", "Category", "Pricing Type", "Base Price (INR)", "Effective From", "Effective To", "Status"])
+        for p in (report.get("package_status_report") or {}).get("packages") or []:
+            writer.writerow([
+                p.get("code") or p.get("package_code") or "",
+                p.get("name") or "",
+                p.get("category") or "",
+                p.get("pricing_type") or "",
+                p.get("base_price") or "0.00",
+                p.get("effective_from") or "",
+                p.get("effective_to") or "",
+                p.get("status") or "",
+            ])
+    elif rtype == "cancellations":
+        writer.writerow(["Booking Number", "Package Code", "Package Name", "Category", "Customer", "Start Date", "Total Amount (INR)", "Cancellation Reason"])
+        for row in report.get("cancellation_report") or []:
+            writer.writerow([
                 row["booking_number"],
                 row["package_code"],
                 row["package_name"],
-                row["package_category"],
+                row["category"],
                 row["customer_name"],
-                row["customer_phone"] or "",
-                row["booking_date"],
                 row["start_date"],
-                row["end_date"],
-                row["guest_count"],
-                row["pricing_type"],
                 row["total_amount"],
-                row["status"],
-                row["invoice_number"] or "",
-                row["invoice_paid"],
-                row["invoice_balance_due"],
+                row["cancellation_reason"],
+            ])
+    elif rtype == "outstanding":
+        writer.writerow(["Invoice Number", "Booking Number", "Customer Name", "Phone", "Package Name", "Total Amount (INR)", "Paid Amount (INR)", "Balance Due (INR)", "Payment Status"])
+        for row in report.get("outstanding_payments_report") or []:
+            writer.writerow([
+                row["invoice_number"],
+                row["booking_number"],
+                row["customer_name"],
+                row.get("customer_phone") or "",
+                row["package_name"],
+                row["total_amount"],
+                row["paid_amount"],
+                row["balance_due"],
+                row["payment_status"],
+            ])
+    else:
+        writer.writerow(
+            [
+                "Booking Number",
+                "Package Code",
+                "Package Name",
+                "Category",
+                "Customer",
+                "Phone",
+                "Booking Date",
+                "Start Date",
+                "End Date",
+                "Guests",
+                "Pricing Type",
+                "Total Amount",
+                "Status",
+                "Invoice Number",
+                "Paid",
+                "Balance Due",
             ]
         )
+        for row in report["booking_report"]["items"]:
+            writer.writerow(
+                [
+                    row["booking_number"],
+                    row["package_code"],
+                    row["package_name"],
+                    row["package_category"],
+                    row["customer_name"],
+                    row["customer_phone"] or "",
+                    row["booking_date"],
+                    row["start_date"],
+                    row["end_date"],
+                    row["guest_count"],
+                    row["pricing_type"],
+                    row["total_amount"],
+                    row["status"],
+                    row["invoice_number"] or "",
+                    row["invoice_paid"],
+                    row["invoice_balance_due"],
+                ]
+            )
+
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=packages-report.csv"},
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename=packages-{rtype}-report.csv"},
     )

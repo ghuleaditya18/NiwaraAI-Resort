@@ -86,7 +86,20 @@ class TestOrderRollbackIsolation(IsolatedTestCase):
         self.assertEqual(resp.status_code, 201)
         order_id = resp.json()["id"]
 
-        # 2. Transition to Ready to trigger BOM deduction
+        # 2. Move through the required kitchen lifecycle. Inventory is deducted
+        # when preparation starts, and the outer test transaction rolls it back.
+        confirmed = self.client.patch(
+            f"/api/orders/{resp.json()['id']}/status",
+            json={"status": "Confirmed"},
+            headers=headers,
+        )
+        self.assertEqual(confirmed.status_code, 200)
+        preparing = self.client.patch(
+            f"/api/orders/{resp.json()['id']}/status",
+            json={"status": "Preparing"},
+            headers=headers,
+        )
+        self.assertEqual(preparing.status_code, 200)
         ready_resp = self.client.patch(
             f"/api/orders/{order_id}/status",
             json={"status": "Ready"},

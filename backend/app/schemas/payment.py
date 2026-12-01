@@ -19,7 +19,11 @@ class PaymentCreate(BaseModel):
 
     payment_method: PaymentMethod
 
+    amount: Decimal | None = Field(default=None, gt=0, max_digits=12, decimal_places=2)
+
     reference_number: str | None = Field(default=None, max_length=100)
+
+    client_request_id: str | None = Field(default=None, min_length=8, max_length=64)
 
     @field_validator("reference_number")
     @classmethod

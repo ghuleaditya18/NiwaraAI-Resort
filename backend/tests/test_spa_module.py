@@ -38,7 +38,10 @@ from app.models.spa import (
 
 # Dedicated Isolated Test Database
 TEST_DB_PATH = Path(__file__).resolve().parent / "test_spa_isolated.db"
-TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL", f"sqlite:///{TEST_DB_PATH.as_posix()}")
+TEST_DATABASE_URL = os.environ.get(
+    "SPA_TEST_DATABASE_URL",
+    os.environ.get("TEST_DATABASE_URL", f"sqlite:///{TEST_DB_PATH.as_posix()}"),
+)
 
 test_engine = create_engine(
     TEST_DATABASE_URL,
@@ -299,6 +302,7 @@ class TestSpaModule(unittest.TestCase):
             "phone": "9123456789",
             "email": "kavita.rao@spa.com",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "is_active": True,
         }).json()
         self.created_staff_ids.append(therapist["id"])
@@ -436,6 +440,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Master Therapist",
             "phone": "9887766554",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "is_active": True,
         }).json()
         self.created_staff_ids.append(therapist["id"])
@@ -448,16 +453,17 @@ class TestSpaModule(unittest.TestCase):
         self.created_customer_ids.append(cust["id"])
 
         # 2. Create Booking
+        booking_day = date.today() + timedelta(days=1)
         mock_now = datetime.combine(date.today(), time(9, 0), tzinfo=ZoneInfo("Asia/Kolkata"))
         with patch("app.services.spa_service.get_kolkata_now", return_value=mock_now):
             bkg_res = self.client.post("/api/spa/bookings", headers=self.spa_headers, json={
                 "customer_id": cust["id"],
                 "staff_id": therapist["id"],
-                "booking_date": date.today().isoformat(),
+                "booking_date": booking_day.isoformat(),
                 "start_time": "14:00",
-                "service_items": [{"service_id": svc["id"], "quantity": 1}],
+                "service_items": [{"service_id": svc["id"], "quantity": 1, "staff_id": therapist["id"], "start_time": "14:00"}],
             })
-        self.assertEqual(bkg_res.status_code, 201)
+        self.assertEqual(bkg_res.status_code, 201, bkg_res.text)
         bkg = bkg_res.json()
         bkg_id = bkg["id"]
         self.created_booking_ids.append(bkg_id)
@@ -476,7 +482,10 @@ class TestSpaModule(unittest.TestCase):
         self.assertEqual(inv_jump.status_code, 400)
 
         # Stage 1 -> 2: Booked -> In Progress (Check-in / Start Therapy)
-        c1 = self.client.patch(f"/api/spa/bookings/{bkg_id}/status", headers=self.spa_headers, json={"status": "In Progress"}).json()
+        with patch("app.services.spa_service.get_kolkata_now", return_value=datetime.combine(booking_day, time(14, 0), tzinfo=ZoneInfo("Asia/Kolkata"))):
+            start_res = self.client.patch(f"/api/spa/bookings/{bkg_id}/status", headers=self.spa_headers, json={"status": "In Progress"})
+        self.assertEqual(start_res.status_code, 200, start_res.text)
+        c1 = start_res.json()
         self.assertEqual(c1["status"], "In Progress")
 
         # Backward transition: In Progress -> Booked must fail with 400 Bad Request
@@ -484,11 +493,11 @@ class TestSpaModule(unittest.TestCase):
         self.assertEqual(inv_back.status_code, 400)
 
         # Stage 2 -> 3: In Progress -> Completed (Complete Session)
-        before_session_end = datetime.combine(date.today(), time(14, 30), tzinfo=ZoneInfo("Asia/Kolkata"))
+        before_session_end = datetime.combine(booking_day, time(14, 30), tzinfo=ZoneInfo("Asia/Kolkata"))
         with patch("app.services.spa_service.get_kolkata_now", return_value=before_session_end):
             too_early = self.client.patch(f"/api/spa/bookings/{bkg_id}/status", headers=self.spa_headers, json={"status": "Completed"})
         self.assertEqual(too_early.status_code, 400)
-        with patch("app.services.spa_service.get_kolkata_now", return_value=datetime.combine(date.today(), time(14, 45), tzinfo=ZoneInfo("Asia/Kolkata"))):
+        with patch("app.services.spa_service.get_kolkata_now", return_value=datetime.combine(booking_day, time(14, 45), tzinfo=ZoneInfo("Asia/Kolkata"))):
             c2 = self.client.patch(f"/api/spa/bookings/{bkg_id}/status", headers=self.spa_headers, json={"status": "Completed"}).json()
         self.assertEqual(c2["status"], "Completed")
 
@@ -536,11 +545,12 @@ class TestSpaModule(unittest.TestCase):
         self.assertGreater(len(pdf_res.content), 1000)
 
         # 7. Record Partial Payment (₹1,000 via UPI)
-        p1_res = self.client.post(f"/api/spa/payments/{inv_id}", headers=self.spa_headers, json={
-            "payment_method": "UPI",
-            "amount": 1000.0,
-            "transaction_reference": "UPI-TXN-12345",
-        })
+        with patch("app.services.spa_service.get_kolkata_now", return_value=datetime.combine(booking_day, time(15, 0), tzinfo=ZoneInfo("Asia/Kolkata"))):
+            p1_res = self.client.post(f"/api/spa/payments/{inv_id}", headers=self.spa_headers, json={
+                "payment_method": "UPI",
+                "amount": 1000.0,
+                "transaction_reference": "UPI-TXN-12345",
+            })
         self.assertEqual(p1_res.status_code, 201)
         p1 = p1_res.json()
         self.created_payment_ids.append(p1["id"])
@@ -559,10 +569,11 @@ class TestSpaModule(unittest.TestCase):
         self.assertIn("exceeds the remaining balance", overpay_res.json()["detail"])
 
         # 9. Settle Remaining Balance (₹1,360 via Cash)
-        p2_res = self.client.post(f"/api/spa/payments/{inv_id}", headers=self.spa_headers, json={
-            "payment_method": "Cash",
-            "amount": 1360.0,
-        })
+        with patch("app.services.spa_service.get_kolkata_now", return_value=datetime.combine(booking_day, time(15, 0), tzinfo=ZoneInfo("Asia/Kolkata"))):
+            p2_res = self.client.post(f"/api/spa/payments/{inv_id}", headers=self.spa_headers, json={
+                "payment_method": "Cash",
+                "amount": 1360.0,
+            })
         self.assertEqual(p2_res.status_code, 201)
         p2 = p2_res.json()
         self.created_payment_ids.append(p2["id"])
@@ -577,7 +588,11 @@ class TestSpaModule(unittest.TestCase):
         self.assertEqual(bkg_final["status"], "Completed")
 
         # 10. Verify Dashboard Summary metrics reflect the data
-        summary = self.client.get("/api/spa/dashboard/summary", headers=self.spa_headers).json()
+        with patch(
+            "app.api.spa.dashboard.get_kolkata_now",
+            return_value=datetime.combine(booking_day, time(15, 0), tzinfo=ZoneInfo("Asia/Kolkata")),
+        ):
+            summary = self.client.get("/api/spa/dashboard/summary", headers=self.spa_headers).json()
         self.assertGreaterEqual(summary["completed_appointments_today"], 1)
         self.assertGreaterEqual(Decimal(str(summary["today_revenue"])), Decimal("2360.00"))
 
@@ -599,6 +614,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Senior Therapist",
             "phone": "9811223344",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "availabilities": [
                 {"day_of_week": i, "start_time": "10:00", "end_time": "18:00", "is_available": True}
                 for i in range(7)
@@ -654,6 +670,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Therapist",
             "phone": "9822334455",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "availabilities": [
                 {"day_of_week": i, "start_time": "10:00", "end_time": "18:00", "is_available": True}
                 for i in range(7)
@@ -699,6 +716,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Lead Therapist",
             "phone": "9833445566",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "availabilities": [
                 {"day_of_week": i, "start_time": "10:00", "end_time": "18:00", "is_available": True}
                 for i in range(7)
@@ -765,6 +783,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Therapist",
             "phone": "9855667788",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
         }).json()
         self.created_staff_ids.append(therapist["id"])
 
@@ -830,6 +849,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Therapist",
             "phone": "9877889900",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
         }).json()
         self.created_staff_ids.append(therapist["id"])
 
@@ -891,6 +911,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Therapist",
             "phone": "9911223344",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
         }).json()
         self.created_staff_ids.append(therapist["id"])
 
@@ -1078,6 +1099,7 @@ class TestSpaModule(unittest.TestCase):
             "designation": "Master Therapist",
             "phone": "9811223344",
             "is_therapist": True,
+            "category_ids": [cat["id"]],
             "availabilities": [
                 {"day_of_week": i, "start_time": "10:00", "end_time": "18:00", "is_available": True}
                 for i in range(7)

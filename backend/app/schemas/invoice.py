@@ -45,7 +45,7 @@ class InvoiceResponse(BaseModel):
 
     invoice_number: str
 
-    order_id: int
+    order_id: int | None = None
 
     order_number: str
 
@@ -65,8 +65,16 @@ class InvoiceResponse(BaseModel):
 
     total_amount: Decimal
 
+    paid_amount: Decimal = Decimal("0.00")
+
+    balance_due: Decimal = Decimal("0.00")
+
     payment_status: PaymentStatus
 
     pdf_path: str | None
 
     created_at: datetime | None = None
+
+    dining_session_id: int | None = None
+
+    dining_session_reference: str | None = None

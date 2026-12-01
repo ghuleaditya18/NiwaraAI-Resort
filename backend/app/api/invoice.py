@@ -1,15 +1,18 @@
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_
 
 from app.core.date_utils import get_date_range
 from app.db.session import get_db
 from app.api.deps import require_roles, require_restaurant_context
 from app.models.entities import (
     Order,
+    RestaurantDiningSession,
+    RestaurantInvoiceItem,
     OrderStatus,
     Invoice,
     Payment,
@@ -49,11 +52,15 @@ def get_invoice_record(db: Session, invoice_id: int):
             joinedload(Invoice.order).joinedload(Order.customer),
             joinedload(Invoice.order).joinedload(Order.table),
             joinedload(Invoice.order).selectinload(Order.items),
+            joinedload(Invoice.dining_session).joinedload(RestaurantDiningSession.customer),
+            joinedload(Invoice.dining_session).joinedload(RestaurantDiningSession.table),
+            selectinload(Invoice.line_items),
+            selectinload(Invoice.payments),
         )
         .filter(
             Invoice.id == invoice_id,
             Invoice.source_module == "RESTAURANT",
-            Invoice.order_id.isnot(None),
+            or_(Invoice.order_id.isnot(None), Invoice.dining_session_id.isnot(None)),
         )
         .first()
     )
@@ -65,33 +72,56 @@ def get_invoice_record(db: Session, invoice_id: int):
 
 
 def build_invoice_response(invoice):
-
     order = invoice.order
-
-    return InvoiceResponse(
-        id=invoice.id,
-        invoice_number=invoice.invoice_number,
-        order_id=order.id,
-        order_number=order.order_number,
-        customer_name=order.customer.full_name,
-        customer_phone=order.customer.phone,
-        table_number=order.table.table_number,
-        items=[
+    session = invoice.dining_session
+    customer = order.customer if order else (session.customer if session else invoice.customer)
+    table = order.table if order else (session.table if session else None)
+    paid_amount = sum(
+        (payment.amount for payment in invoice.payments or [] if payment.status == PaymentStatus.PAID),
+        Decimal("0.00"),
+    )
+    balance_due = max(Decimal("0.00"), invoice.total_amount - paid_amount)
+    if invoice.dining_session_id:
+        items = [
+            InvoiceItemResponse(
+                item_name=f"{item.order_number} · {item.item_name}",
+                quantity=item.quantity,
+                unit_price=item.unit_price,
+                line_total=item.line_total,
+            )
+            for item in invoice.line_items
+        ]
+    else:
+        items = [
             InvoiceItemResponse(
                 item_name=item.item_name,
                 quantity=item.quantity,
                 unit_price=item.unit_price,
                 line_total=item.line_total,
             )
-            for item in order.items
-        ],
+            for item in (order.items if order else [])
+        ]
+
+    return InvoiceResponse(
+        id=invoice.id,
+        invoice_number=invoice.invoice_number,
+        order_id=order.id if order else None,
+        order_number=order.order_number if order else (session.session_reference if session else ""),
+        customer_name=customer.full_name if customer else "",
+        customer_phone=customer.phone if customer else "",
+        table_number=table.table_number if table else "",
+        items=items,
         subtotal=invoice.subtotal,
         gst_rate=invoice.gst_rate,
         gst_amount=invoice.gst_amount,
         total_amount=invoice.total_amount,
+        paid_amount=paid_amount,
+        balance_due=balance_due,
         payment_status=invoice.payment_status,
         pdf_path=invoice.pdf_path,
         created_at=invoice.created_at,
+        dining_session_id=session.id if session else None,
+        dining_session_reference=session.session_reference if session else None,
     )
 
 
@@ -103,6 +133,7 @@ def build_invoice_response(invoice):
 @router.post("/", response_model=InvoiceResponse, status_code=201)
 def create_invoice(
     data: InvoiceCreate,
+    response: Response,
     db: Session = Depends(get_db),
 ):
 
@@ -120,9 +151,10 @@ def create_invoice(
     if order is None:
         raise HTTPException(status_code=404, detail="Order not found.")
 
-    if order.status != OrderStatus.SERVED:
+    if order.dining_session_id is not None:
         raise HTTPException(
-            status_code=400, detail="Invoice can only be generated for served orders."
+            status_code=409,
+            detail="This order is part of a dining session. Generate the consolidated session bill instead.",
         )
 
     existing_invoice = (
@@ -130,8 +162,12 @@ def create_invoice(
     )
 
     if existing_invoice:
+        response.status_code = 200
+        return build_invoice_response(get_invoice_record(db, existing_invoice.id))
+
+    if order.status != OrderStatus.SERVED:
         raise HTTPException(
-            status_code=409, detail="An invoice already exists for this order."
+            status_code=400, detail="Invoice can only be generated for served orders."
         )
 
     if not order.items:
@@ -168,6 +204,11 @@ def create_invoice(
 
         db.rollback()
 
+        existing_invoice = db.query(Invoice).filter(Invoice.order_id == data.order_id).first()
+        if existing_invoice is not None:
+            response.status_code = 200
+            return build_invoice_response(get_invoice_record(db, existing_invoice.id))
+
         raise HTTPException(
             status_code=409, detail="An invoice already exists for this order."
         )
@@ -191,8 +232,12 @@ def get_all_invoices(
             joinedload(Invoice.order).joinedload(Order.customer),
             joinedload(Invoice.order).joinedload(Order.table),
             joinedload(Invoice.order).selectinload(Order.items),
+            joinedload(Invoice.dining_session).joinedload(RestaurantDiningSession.customer),
+            joinedload(Invoice.dining_session).joinedload(RestaurantDiningSession.table),
+            selectinload(Invoice.line_items),
+            selectinload(Invoice.payments),
         )
-        .filter(Invoice.source_module == "RESTAURANT", Invoice.order_id.isnot(None))
+        .filter(Invoice.source_module == "RESTAURANT")
     )
 
     start_dt, end_dt = get_date_range(preset, start_date, end_date)
@@ -251,7 +296,7 @@ def delete_invoice(
         .filter(
             Invoice.id == invoice_id,
             Invoice.source_module == "RESTAURANT",
-            Invoice.order_id.isnot(None),
+            or_(Invoice.order_id.isnot(None), Invoice.dining_session_id.isnot(None)),
         )
         .with_for_update()
         .first()
@@ -267,6 +312,8 @@ def delete_invoice(
         )
 
     invoice_number = invoice.invoice_number
+    if invoice.dining_session is not None and invoice.dining_session.status == "Bill Requested":
+        invoice.dining_session.status = "Open"
     db.delete(invoice)
     db.commit()
     return {"message": f"Invoice {invoice_number} deleted successfully."}

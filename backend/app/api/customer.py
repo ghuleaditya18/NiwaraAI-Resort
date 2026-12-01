@@ -1,9 +1,16 @@
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 
 from app.db.session import get_db
-from app.models.entities import Customer, User
+from app.models.entities import (
+    Customer,
+    Order,
+    OrderStatus,
+    RestaurantDiningSession,
+    User,
+)
 from app.api.deps import require_roles, require_restaurant_context, require_restaurant_context_image
 from app.services.entity_image_service import (
     validate_image_file,
@@ -33,9 +40,14 @@ router = APIRouter(
 # ==========================================
 
 
-def get_customer_record(db: Session, customer_id: int):
-
-    customer = db.query(Customer).filter(Customer.id == customer_id).first()
+def get_customer_record(db: Session, customer_id: int, *, lock: bool = False):
+    query = db.query(Customer).filter(
+        Customer.id == customer_id,
+        Customer.is_deleted.is_(False),
+    )
+    if lock:
+        query = query.with_for_update()
+    customer = query.first()
 
     if customer is None:
         raise HTTPException(status_code=404, detail="Customer not found.")
@@ -89,7 +101,12 @@ def get_all_customers(
     db: Session = Depends(get_db),
 ):
 
-    customers = db.query(Customer).order_by(Customer.id.desc()).all()
+    customers = (
+        db.query(Customer)
+        .filter(Customer.is_deleted.is_(False))
+        .order_by(Customer.id.desc())
+        .all()
+    )
 
     return customers
 
@@ -155,24 +172,59 @@ def delete_customer(
     db: Session = Depends(get_db),
 ):
 
-    customer = get_customer_record(db, customer_id)
-
-    # Preserve customers linked to historical orders.
-    if customer.orders:
-
+    customer = get_customer_record(db, customer_id, lock=True)
+    active_order = db.query(Order.id).filter(
+        Order.customer_id == customer.id,
+        Order.status.notin_([OrderStatus.COMPLETED, OrderStatus.CANCELLED]),
+    ).first()
+    active_session = db.query(RestaurantDiningSession.id).filter(
+        RestaurantDiningSession.customer_id == customer.id,
+        RestaurantDiningSession.status.in_(["Open", "Bill Requested"]),
+    ).first()
+    if active_order or active_session:
         raise HTTPException(
             status_code=409,
-            detail=(
-                "Customer cannot be deleted because existing orders "
-                "are associated with this customer."
-            ),
+            detail="Customer cannot be removed while an order or dining session is still in progress.",
         )
 
-    delete_entity_image(db, "restaurant_customer", customer.id, business_context="restaurant")
-    db.delete(customer)
-    db.commit()
+    # Keep transaction references intact. Remove unreferenced customer rows
+    # permanently, but soft-delete records referenced by historical activity.
+    has_history = False
+    for table in Customer.__table__.metadata.tables.values():
+        if table is Customer.__table__:
+            continue
+        customer_fk_columns = [
+            foreign_key.parent
+            for foreign_key in table.foreign_keys
+            if foreign_key.column.table is Customer.__table__
+            and foreign_key.column.name == "id"
+        ]
+        if not customer_fk_columns:
+            continue
+        reference_exists = db.execute(
+            select(*table.primary_key.columns)
+            .select_from(table)
+            .where(
+                or_(*(column == customer.id for column in customer_fk_columns))
+            ).limit(1)
+        ).first()
+        if reference_exists:
+            has_history = True
+            break
 
-    return {"message": "Customer deleted successfully."}
+    if has_history:
+        customer.is_deleted = True
+        customer.image_url = None
+        db.commit()
+        message = "Customer removed from active records. Historical transaction records were preserved."
+    else:
+        db.delete(customer)
+        db.commit()
+        message = "Customer deleted successfully."
+
+    delete_entity_image(db, "restaurant_customer", customer_id, business_context="restaurant")
+
+    return {"message": message, "removed_from_active_records": True, "history_preserved": has_history}
 
 
 # ==========================================

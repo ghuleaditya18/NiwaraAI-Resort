@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.core.branding import APP_NAME
 from app.core.date_utils import get_kolkata_now, get_kolkata_today
+from app.models.activities import Activity
 from app.models.entities import Customer, Invoice, MenuItem, Payment, PaymentMethod, PaymentStatus
 from app.models.packages import (
     Package,
@@ -404,6 +405,30 @@ def get_supported_inclusion_references(db: Session) -> dict[str, list[dict]]:
         refs["Meal Plan"] = []
 
     try:
+        activities = (
+            db.query(Activity)
+            .filter(
+                Activity.business_context == "ACTIVITY",
+                Activity.is_deleted.is_(False),
+                Activity.status == "Active",
+            )
+            .order_by(Activity.name.asc())
+            .limit(100)
+            .all()
+        )
+        refs["Activity"] = [
+            {
+                "reference_module": "ACTIVITY",
+                "reference_id": activity.id,
+                "label": activity.name,
+                "meta": f"{activity.booking_type} Â· {activity.duration_minutes} mins",
+            }
+            for activity in activities
+        ]
+    except Exception:
+        refs["Activity"] = []
+
+    try:
         trn_services = (
             db.query(TransportServiceType)
             .filter(
@@ -464,9 +489,19 @@ def validate_inclusion_reference(
             raise HTTPException(status_code=404, detail=f"Referenced Transport Service #{reference_id} not found.")
         return "TRANSPORT", trn.id, reference_label or trn.service_name
 
-    # Pending modules (Activity, Amenity, Other): preserve reference cleanly without fake coupling
+    if inclusion_type == PackageInclusionType.ACTIVITY.value:
+        activity = db.query(Activity).filter(
+            Activity.id == reference_id,
+            Activity.business_context == "ACTIVITY",
+            Activity.is_deleted.is_(False),
+            Activity.status == "Active",
+        ).first()
+        if not activity:
+            raise HTTPException(status_code=404, detail=f"Referenced Activity #{reference_id} not found or inactive.")
+        return "ACTIVITY", activity.id, reference_label or activity.name
+
+    # Amenity and Other are intentionally free-text inclusions without a catalog reference.
     default_module = {
-        PackageInclusionType.ACTIVITY.value: "ACTIVITY",
         PackageInclusionType.TRANSPORT_SERVICE.value: "TRANSPORT",
     }.get(inclusion_type, reference_module)
     return reference_module or default_module, reference_id, reference_label

@@ -106,8 +106,19 @@ def cancel_stale_orders(db: Session, timeout_hours: int | None = None) -> list[i
             .filter(OrderStatusHistory.order_id == order.id)
             .scalar()
         )
-        if latest_history_time and latest_history_time > last_activity:
-            last_activity = latest_history_time
+        if latest_history_time:
+            # SQLite drops timezone metadata from DateTime columns. Treat these
+            # persisted values as local business time before comparing them to
+            # the timezone-aware cutoff.
+            if latest_history_time.tzinfo is None and cutoff_time.tzinfo is not None:
+                latest_history_time = latest_history_time.replace(tzinfo=cutoff_time.tzinfo)
+            if last_activity.tzinfo is None and cutoff_time.tzinfo is not None:
+                last_activity = last_activity.replace(tzinfo=cutoff_time.tzinfo)
+            if latest_history_time > last_activity:
+                last_activity = latest_history_time
+
+        if last_activity.tzinfo is None and cutoff_time.tzinfo is not None:
+            last_activity = last_activity.replace(tzinfo=cutoff_time.tzinfo)
 
         # If there was a meaningful update within the cutoff window, skip
         if last_activity > cutoff_time:

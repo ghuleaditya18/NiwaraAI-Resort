@@ -1,4 +1,4 @@
-from datetime import date, time, datetime
+from datetime import date, time, datetime, timedelta
 from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session, joinedload
@@ -35,16 +35,28 @@ from app.services.spa_service import (
     time_to_seconds,
     seconds_to_time,
 )
+from app.core.date_utils import KOLKATA_TZ
 
 router = APIRouter(dependencies=[Depends(require_spa_context)])
 
 
 def build_booking_response(b: SpaBooking, db: Session) -> SpaBookingResponse:
+    if b.actual_start_at and b.booking_services:
+        duration = sum(item.duration_minutes * item.quantity for item in b.booking_services)
+        actual_end_at = b.actual_start_at + timedelta(minutes=duration)
+    else:
+        actual_end_at = None
     services = [
         SpaBookingServiceResponse(
             id=bs.id,
             service_id=bs.service_id,
             service_name=bs.service_name,
+            staff_id=bs.staff_id or b.staff_id,
+            therapist_name=bs.therapist.full_name if bs.therapist else (b.therapist.full_name if b.therapist else "Therapist"),
+            start_time=bs.start_time.strftime("%H:%M") if bs.start_time else b.start_time.strftime("%H:%M"),
+            end_time=bs.end_time.strftime("%H:%M") if bs.end_time else b.end_time.strftime("%H:%M"),
+            category_id=bs.service.category_id,
+            category_name=bs.service.category.name if bs.service and bs.service.category else "Uncategorized",
             unit_price=bs.unit_price,
             duration_minutes=bs.duration_minutes,
             quantity=bs.quantity,
@@ -82,8 +94,11 @@ def build_booking_response(b: SpaBooking, db: Session) -> SpaBookingResponse:
         booking_date=b.booking_date,
         start_time=b.start_time.strftime("%H:%M"),
         end_time=b.end_time.strftime("%H:%M"),
+        actual_start_at=b.actual_start_at,
+        actual_end_at=actual_end_at,
         status=b.status,
         estimated_total=b.estimated_total,
+        discount_amount=b.discount_amount,
         notes=b.notes,
         created_at=b.created_at,
         updated_at=b.updated_at,
@@ -223,7 +238,7 @@ def create_booking(
     current_user: User = Depends(require_spa_context),
 ):
     service_items_dict = [
-        {"service_id": it.service_id, "quantity": it.quantity}
+        {"service_id": it.service_id, "quantity": it.quantity, "staff_id": it.staff_id, "start_time": it.start_time}
         for it in payload.service_items
     ]
 
@@ -235,9 +250,9 @@ def create_booking(
         db=db,
         customer_id=payload.customer_id,
         new_customer_data=new_cust_dict,
-        staff_id=payload.staff_id,
+        staff_id=payload.staff_id or payload.service_items[0].staff_id,
         booking_date=payload.booking_date,
-        start_time_str=payload.start_time,
+        start_time_str=payload.start_time or payload.service_items[0].start_time,
         service_items=service_items_dict,
         notes=payload.notes,
         created_by_user_id=current_user.id,
@@ -281,6 +296,7 @@ def update_booking_status(
         new_status_raw=payload.status,
         changed_by_user_id=current_user.id,
         note=payload.note,
+        early_start_approved=payload.early_start_approved,
     )
     return build_booking_response(booking, db)
 

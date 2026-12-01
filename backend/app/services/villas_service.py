@@ -41,6 +41,8 @@ VILLA_DEFAULT_TAX_RATE = Decimal("18.00")
 DEFAULT_CHECK_IN_TIME = "14:00"
 DEFAULT_CHECK_OUT_TIME = "11:00"
 DEFAULT_LATE_CHECKOUT_GRACE_MINUTES = 30
+MIN_LATE_CHECKOUT_GRACE_MINUTES = 30
+MAX_LATE_CHECKOUT_GRACE_MINUTES = 60
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _SQLITE_BOOKING_LOCK = threading.RLock()
 ACTIVE_STAY_STATUSES = (
@@ -159,6 +161,15 @@ def get_or_create_villa_settings(db: Session) -> VillaPropertySettings:
         db.add(row)
         db.commit()
         db.refresh(row)
+    else:
+        stored_grace = int(row.late_checkout_grace_minutes)
+        if stored_grace < MIN_LATE_CHECKOUT_GRACE_MINUTES:
+            row.late_checkout_grace_minutes = MIN_LATE_CHECKOUT_GRACE_MINUTES
+        elif stored_grace > MAX_LATE_CHECKOUT_GRACE_MINUTES:
+            row.late_checkout_grace_minutes = MAX_LATE_CHECKOUT_GRACE_MINUTES
+        if row.late_checkout_grace_minutes != stored_grace:
+            db.commit()
+            db.refresh(row)
     return row
 
 
@@ -304,12 +315,20 @@ def derive_invoice_payment_status(
     return "Partially Paid"
 
 
+def early_checkout_night_count(booking: StayBooking, checkout_date: date) -> int:
+    booked_nights = max(1, (booking.check_out - booking.check_in).days)
+    # A villa stay has a one-night minimum; only fully unused nights are credited.
+    unused_nights = max(0, (booking.check_out - checkout_date).days)
+    return min(max(0, booked_nights - 1), unused_nights)
+
+
 def sync_villa_invoice(
     db: Session,
     booking: StayBooking,
     *,
     finalize: bool = False,
     late_checkout_fee: Decimal | None = None,
+    early_checkout_nights: int = 0,
 ) -> VillaInvoice:
     invoice = (
         db.query(VillaInvoice)
@@ -352,7 +371,14 @@ def sync_villa_invoice(
     else:
         late_fee_total = Decimal("0.00")
 
-    subtotal = money(accommodation_total + service_total + late_fee_total)
+    booked_nights = max(1, (booking.check_out - booking.check_in).days)
+    credited_nights = min(max(0, booked_nights - 1), max(0, int(early_checkout_nights)))
+    early_checkout_credit = (
+        money(accommodation_total * Decimal(credited_nights) / Decimal(booked_nights))
+        if credited_nights
+        else Decimal("0.00")
+    )
+    subtotal = money(accommodation_total - early_checkout_credit + service_total + late_fee_total)
     tax_rate = invoice.tax_rate if invoice else VILLA_DEFAULT_TAX_RATE
     tax_amount = money(subtotal * tax_rate / Decimal("100"))
     total_amount = money(subtotal + tax_amount)
@@ -361,7 +387,7 @@ def sync_villa_invoice(
         fin = compute_invoice_financials(db, invoice)
         net_paid = fin["paid_amount"]
         refunded_amount = fin["refunded_amount"]
-        if total_amount < net_paid:
+        if total_amount < net_paid and credited_nights == 0:
             raise HTTPException(
                 409,
                 "Final invoice total cannot be less than net payments already received.",
@@ -416,6 +442,20 @@ def sync_villa_invoice(
             service_request_id=None,
         )
     )
+
+    if early_checkout_credit > Decimal("0.00"):
+        db.add(
+            VillaInvoiceItem(
+                invoice_id=invoice.id,
+                item_type="EARLY_CHECKOUT_CREDIT",
+                description=f"Early Checkout Credit ({credited_nights} unused night{'s' if credited_nights != 1 else ''})",
+                quantity=credited_nights,
+                unit_price=-money(early_checkout_credit / Decimal(credited_nights)),
+                total_amount=-early_checkout_credit,
+                booking_id=booking.id,
+                service_request_id=None,
+            )
+        )
 
     seen_service_req_ids: set[int] = set()
     for req in completed_services:
@@ -472,6 +512,12 @@ def build_checkout_summary(db: Session, booking: StayBooking) -> dict:
     late_eval = evaluate_late_checkout(booking, policy, now_ist)
 
     invoice = booking.invoice
+    checkout_date = (
+        to_kolkata_aware(booking.actual_check_out_at).date()
+        if booking.actual_check_out_at
+        else now_ist.date()
+    )
+    early_nights = early_checkout_night_count(booking, checkout_date)
     completed_services = (
         db.query(ServiceRequest)
         .filter(
@@ -492,11 +538,33 @@ def build_checkout_summary(db: Session, booking: StayBooking) -> dict:
         tax_rate = money(invoice.tax_rate)
         tax_amount = money(invoice.tax_amount)
         total_amount = money(invoice.total_amount)
+        early_credit = money(
+            sum(
+                (
+                    abs(money(item.total_amount))
+                    for item in invoice.items
+                    if item.item_type == "EARLY_CHECKOUT_CREDIT"
+                ),
+                Decimal("0.00"),
+            )
+        )
+        early_nights = max(
+            0,
+            sum(
+                (int(item.quantity) for item in invoice.items if item.item_type == "EARLY_CHECKOUT_CREDIT"),
+            ),
+        )
         fin = compute_invoice_financials(db, invoice)
         is_late = late_fee_amount > Decimal("0.00")
     else:
         late_fee_amount = late_eval["applicable_fee"]
-        subtotal = money(accommodation_total + service_total + late_fee_amount)
+        booked_nights = max(1, (booking.check_out - booking.check_in).days)
+        early_credit = (
+            money(accommodation_total * Decimal(early_nights) / Decimal(booked_nights))
+            if early_nights
+            else Decimal("0.00")
+        )
+        subtotal = money(accommodation_total - early_credit + service_total + late_fee_amount)
         tax_rate = money(invoice.tax_rate) if invoice else VILLA_DEFAULT_TAX_RATE
         tax_amount = money(subtotal * tax_rate / Decimal("100"))
         total_amount = money(subtotal + tax_amount)
@@ -539,6 +607,11 @@ def build_checkout_summary(db: Session, booking: StayBooking) -> dict:
         "accommodation_total": accommodation_total,
         "service_total": service_total,
         "late_checkout_fee": late_fee_amount,
+        "early_checkout_nights": early_nights,
+        "early_checkout_credit": early_credit,
+        "early_checkout_refund_due": max(
+            Decimal("0.00"), money(fin["paid_amount"] - total_amount)
+        ),
         "subtotal": subtotal,
         "tax_rate": tax_rate,
         "tax_amount": tax_amount,
@@ -657,6 +730,37 @@ def transition_villa_booking_status(
         .first()
     )
 
+    if target_status == StayStatus.CHECKED_IN.value:
+        if not invoice:
+            raise HTTPException(409, "A stay invoice must exist before check-in.")
+        fin = compute_invoice_financials(db, invoice)
+        minimum_advance = money(money(invoice.total_amount) / Decimal("2"))
+        if fin["paid_amount"] < minimum_advance:
+            raise HTTPException(
+                409,
+                f"At least 50% of the stay invoice ({format_inr(minimum_advance)}) must be paid before check-in.",
+            )
+
+    if target_status == StayStatus.CHECKED_OUT.value:
+        early_checkout_nights = early_checkout_night_count(row, now_ist.date())
+        invoice = sync_villa_invoice(
+            db,
+            row,
+            finalize=False,
+            late_checkout_fee=late_eval["applicable_fee"] if late_eval else Decimal("0.00"),
+            early_checkout_nights=early_checkout_nights,
+        )
+        fin = compute_invoice_financials(db, invoice)
+        if fin["balance_due"] > Decimal("0.00"):
+            # Persist the refreshed draft total so staff can collect the exact
+            # outstanding balance before retrying checkout.
+            row.actual_check_out_at = None
+            db.commit()
+            raise HTTPException(
+                409,
+                f"Settle the remaining stay balance ({format_inr(fin['balance_due'])}) before checkout.",
+            )
+
     if target_status in {StayStatus.CANCELLED.value, StayStatus.NO_SHOW.value}:
         if invoice:
             fin = compute_invoice_financials(db, invoice)
@@ -672,7 +776,13 @@ def transition_villa_booking_status(
     if target_status == StayStatus.CHECKED_OUT.value:
         row.unit.housekeeping_status = "Needs Cleaning"
         applicable_late_fee = late_eval["applicable_fee"] if late_eval else Decimal("0.00")
-        sync_villa_invoice(db, row, finalize=True, late_checkout_fee=applicable_late_fee)
+        sync_villa_invoice(
+            db,
+            row,
+            finalize=True,
+            late_checkout_fee=applicable_late_fee,
+            early_checkout_nights=early_checkout_nights,
+        )
 
     history_reason = clean_reason or f"Booking transitioned from {previous_status} to {target_status}."
     if target_status == StayStatus.CHECKED_OUT.value and late_eval and late_eval["applicable_fee"] > Decimal("0.00"):

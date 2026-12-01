@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     Enum as SQLAlchemyEnum,
     ForeignKey,
+    Index,
     Integer,
     LargeBinary,
     Numeric,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 
 from sqlalchemy.orm import (
@@ -255,6 +257,14 @@ class Customer(TimestampMixin, Base):
         nullable=True
     )
 
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+        index=True,
+    )
+
     orders: Mapped[list[Order]] = relationship(
         back_populates="customer"
     )
@@ -300,6 +310,52 @@ class RestaurantTable(TimestampMixin, Base):
     orders: Mapped[list[Order]] = relationship(
         back_populates="table"
     )
+
+    dining_sessions: Mapped[list[RestaurantDiningSession]] = relationship(
+        back_populates="table"
+    )
+
+
+class RestaurantDiningSession(TimestampMixin, Base):
+    __tablename__ = "restaurant_dining_sessions"
+    __table_args__ = (
+        Index(
+            "uq_restaurant_dining_sessions_active_table",
+            "table_id",
+            unique=True,
+            sqlite_where=text("status IN ('Open', 'Bill Requested')"),
+            postgresql_where=text("status IN ('Open', 'Bill Requested')"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    session_reference: Mapped[str] = mapped_column(String(30), unique=True, nullable=False)
+    table_id: Mapped[int] = mapped_column(
+        ForeignKey("restaurant_tables.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    customer_id: Mapped[int] = mapped_column(
+        ForeignKey("customers.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    opened_by_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    opened_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    closed_by_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="Open", server_default="Open", nullable=False)
+    guest_count: Mapped[int] = mapped_column(Integer, default=1, server_default="1", nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    table: Mapped[RestaurantTable] = relationship(back_populates="dining_sessions")
+    customer: Mapped[Customer] = relationship()
+    opened_by: Mapped[User] = relationship(foreign_keys=[opened_by_user_id])
+    closed_by: Mapped[User | None] = relationship(foreign_keys=[closed_by_user_id])
+    orders: Mapped[list[Order]] = relationship(back_populates="dining_session")
+    invoice: Mapped[Invoice | None] = relationship(back_populates="dining_session", uselist=False)
 
 
 # ==========================================
@@ -413,6 +469,8 @@ class Order(TimestampMixin, Base):
         nullable=False
     )
 
+    client_request_id: Mapped[str | None] = mapped_column(String(64), unique=True, nullable=True, index=True)
+
     customer_id: Mapped[int] = mapped_column(
         ForeignKey("customers.id", ondelete="RESTRICT"),
         nullable=False
@@ -421,6 +479,12 @@ class Order(TimestampMixin, Base):
     table_id: Mapped[int] = mapped_column(
         ForeignKey("restaurant_tables.id", ondelete="RESTRICT"),
         nullable=False
+    )
+
+    dining_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("restaurant_dining_sessions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
     )
 
     created_by_user_id: Mapped[int] = mapped_column(
@@ -459,6 +523,10 @@ class Order(TimestampMixin, Base):
     )
 
     table: Mapped[RestaurantTable] = relationship(
+        back_populates="orders"
+    )
+
+    dining_session: Mapped[RestaurantDiningSession | None] = relationship(
         back_populates="orders"
     )
 
@@ -612,6 +680,13 @@ class Invoice(TimestampMixin, Base):
         nullable=True
     )
 
+    dining_session_id: Mapped[int | None] = mapped_column(
+        ForeignKey("restaurant_dining_sessions.id", ondelete="RESTRICT"),
+        unique=True,
+        nullable=True,
+        index=True,
+    )
+
     source_module: Mapped[str] = mapped_column(
         String(30),
         default="RESTAURANT",
@@ -698,11 +773,41 @@ class Invoice(TimestampMixin, Base):
         back_populates="invoice"
     )
 
+    dining_session: Mapped[RestaurantDiningSession | None] = relationship(
+        back_populates="invoice"
+    )
+
+    line_items: Mapped[list[RestaurantInvoiceItem]] = relationship(
+        back_populates="invoice",
+        cascade="all, delete-orphan",
+        order_by="RestaurantInvoiceItem.id",
+    )
+
     customer: Mapped[Customer | None] = relationship()
 
     payments: Mapped[list[Payment]] = relationship(
         back_populates="invoice"
     )
+
+
+class RestaurantInvoiceItem(Base):
+    __tablename__ = "restaurant_invoice_items"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    invoice_id: Mapped[int] = mapped_column(
+        ForeignKey("invoices.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("orders.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    order_number: Mapped[str] = mapped_column(String(30), nullable=False)
+    item_name: Mapped[str] = mapped_column(String(150), nullable=False)
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False)
+    unit_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    line_total: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+
+    invoice: Mapped[Invoice] = relationship(back_populates="line_items")
+    order: Mapped[Order] = relationship()
 
 
 # ==========================================
@@ -743,6 +848,13 @@ class Payment(TimestampMixin, Base):
     reference_number: Mapped[str | None] = mapped_column(
         String(100),
         nullable=True
+    )
+
+    client_request_id: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        unique=True,
+        index=True,
     )
 
     paid_at: Mapped[datetime | None] = mapped_column(
