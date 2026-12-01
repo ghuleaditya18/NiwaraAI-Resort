@@ -20,6 +20,7 @@ import ProfilePhotoUpload from "../../../components/ProfilePhotoUpload";
 import AuthenticatedImage from "../../../components/AuthenticatedImage";
 import BulkSelectionBar from "../../../components/BulkSelectionBar";
 import useBulkSelection from "../../../hooks/useBulkSelection";
+import { sanitizeMobileInput, validateEmailAddress, validateMobileNumber } from "../../../utils/validation";
 
 function formatCurrency(val) {
   const num = Number(val || 0);
@@ -39,6 +40,7 @@ export default function SpaCustomers() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCustomer, setEditingCustomer] = useState(null);
   const [form, setForm] = useState({ full_name: "", phone: "", email: "", notes: "", is_active: true });
+  const [fieldErrors, setFieldErrors] = useState({});
   const [selectedImageFile, setSelectedImageFile] = useState(null);
   const [isImageRemoved, setIsImageRemoved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -67,12 +69,23 @@ export default function SpaCustomers() {
 
   const handleSaveCustomer = async (e) => {
     e.preventDefault();
+    const nextErrors = {};
+    if (form.full_name.trim().length < 2) {
+      nextErrors.full_name = "Customer name must contain at least 2 characters.";
+    }
+    const phoneCheck = validateMobileNumber(form.phone, { required: true });
+    if (!phoneCheck.valid) nextErrors.phone = phoneCheck.error;
+    const emailCheck = validateEmailAddress(form.email, { required: false });
+    if (!emailCheck.valid) nextErrors.email = emailCheck.error;
+    setFieldErrors(nextErrors);
+    if (Object.keys(nextErrors).length) return;
+
     setSaving(true);
     try {
       const payload = {
         full_name: form.full_name.trim(),
-        phone: form.phone.trim(),
-        email: form.email?.trim() || null,
+        phone: phoneCheck.normalized,
+        email: emailCheck.normalized || null,
         notes: form.notes?.trim() || null,
         is_active: Boolean(form.is_active),
       };
@@ -104,7 +117,8 @@ export default function SpaCustomers() {
       setEditingCustomer(null);
       setSelectedImageFile(null);
       setIsImageRemoved(false);
-      fetchCustomers();
+      setFieldErrors({});
+      await fetchCustomers();
     } catch (err) {
       showError(err?.response?.data?.detail || "Failed to save customer.", "Save Error");
     } finally {
@@ -174,6 +188,7 @@ export default function SpaCustomers() {
             onClick={() => {
               setEditingCustomer(null);
               setForm({ full_name: "", phone: "", email: "", notes: "", is_active: true });
+              setFieldErrors({});
               setSelectedImageFile(null);
               setIsImageRemoved(false);
               setModalOpen(true);
@@ -303,6 +318,7 @@ export default function SpaCustomers() {
                               notes: c.notes || "",
                               is_active: c.is_active,
                             });
+                            setFieldErrors({});
                             setSelectedImageFile(null);
                             setIsImageRemoved(false);
                             setModalOpen(true);
@@ -373,10 +389,14 @@ export default function SpaCustomers() {
               type="text"
               required
               value={form.full_name}
-              onChange={(e) => setForm({ ...form, full_name: e.target.value })}
-              placeholder="e.g. Radhika Apte"
+              onChange={(e) => {
+                setForm((previous) => ({ ...previous, full_name: e.target.value }));
+                setFieldErrors((previous) => ({ ...previous, full_name: "" }));
+              }}
+              placeholder="Enter full name"
               className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#292524] text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
             />
+            {fieldErrors.full_name && <p className="mt-1 text-xs font-medium text-red-600">{fieldErrors.full_name}</p>}
           </div>
 
           <div>
@@ -386,11 +406,17 @@ export default function SpaCustomers() {
             <input
               type="tel"
               required
+              inputMode="numeric"
+              maxLength={10}
               value={form.phone}
-              onChange={(e) => setForm({ ...form, phone: e.target.value })}
-              placeholder="e.g. 9876543210"
+              onChange={(e) => {
+                setForm((previous) => ({ ...previous, phone: sanitizeMobileInput(e.target.value) }));
+                setFieldErrors((previous) => ({ ...previous, phone: "" }));
+              }}
+              placeholder="Enter mobile number"
               className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#292524] text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
             />
+            {fieldErrors.phone && <p className="mt-1 text-xs font-medium text-red-600">{fieldErrors.phone}</p>}
           </div>
 
           <div>
@@ -399,22 +425,27 @@ export default function SpaCustomers() {
             </label>
             <input
               type="email"
+              maxLength={150}
               value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
-              placeholder="e.g. guest@example.com"
+              onChange={(e) => {
+                setForm((previous) => ({ ...previous, email: e.target.value }));
+                setFieldErrors((previous) => ({ ...previous, email: "" }));
+              }}
+              placeholder="Enter email"
               className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#292524] text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
             />
+            {fieldErrors.email && <p className="mt-1 text-xs font-medium text-red-600">{fieldErrors.email}</p>}
           </div>
 
           <div>
             <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
-              Notes / Essential Oil Allergies / Preferences
+              Preferences
             </label>
             <textarea
               rows="3"
               value={form.notes}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              placeholder="e.g. Sensitive to eucalyptus oil; prefers firm pressure..."
+              placeholder="Enter Prefernces"
               className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-[#292524] text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
             />
           </div>
@@ -442,9 +473,10 @@ export default function SpaCustomers() {
             </button>
             <button
               type="submit"
+              disabled={saving}
               className="px-5 py-2 font-bold rounded-xl bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] text-[#0D1420] font-bold hover:opacity-95 cursor-pointer transition shadow-xs"
             >
-              Save Guest
+              {saving ? "Saving..." : "Save Guest"}
             </button>
           </div>
         </form>

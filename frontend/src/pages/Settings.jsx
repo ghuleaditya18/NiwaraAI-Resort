@@ -432,12 +432,13 @@ export default function Settings() {
     e.preventDefault();
     setVillaPolicyError("");
     const errors = {};
+    const graceRaw = String(villaPolicyForm.late_checkout_grace_minutes ?? "").trim();
     const grace = Number(villaPolicyForm.late_checkout_grace_minutes);
-    if (!Number.isInteger(grace) || grace < 0 || grace > 720) {
-      errors.late_checkout_grace_minutes = "Enter a whole number from 0 to 720 minutes.";
+    if (!graceRaw || !Number.isInteger(grace) || grace < 30 || grace > 60) {
+      errors.late_checkout_grace_minutes = "Grace period must be a whole number from 30 to 60 minutes.";
     }
     const feeRaw = String(villaPolicyForm.default_late_checkout_fee ?? "").trim();
-    if (feeRaw !== "" && (Number.isNaN(Number(feeRaw)) || Number(feeRaw) < 0)) {
+    if (feeRaw !== "" && (!Number.isFinite(Number(feeRaw)) || Number(feeRaw) < 0)) {
       errors.default_late_checkout_fee = "Enter a valid non-negative amount.";
     }
     setVillaPolicyFieldErrors(errors);
@@ -545,7 +546,7 @@ export default function Settings() {
         email: trimmedEmail,
         phone: phoneCheck?.normalized || null,
       });
-      updateUser(updated);
+      updateUser(updated, { shareManagerProfile: isManager });
       showSuccess(
         "Your profile details have been successfully updated.",
         "Profile Updated"
@@ -603,7 +604,7 @@ export default function Settings() {
             ? "Settings"
             : isVillaContext || isPackageContext || isActivityContext || isTransportContext
               ? "Settings"
-              : "System Settings"
+              : "Settings"
         }
         actions={
           <div className="flex flex-wrap sm:inline-flex rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-white dark:bg-[#101722] p-1 shadow-2xs gap-1 max-w-full">
@@ -732,9 +733,7 @@ export default function Settings() {
                                 : "Receptionist User")}
                     </h2>
                   </div>
-                  <p className="mt-0.5 text-xs sm:text-sm text-stone-500 dark:text-stone-400 truncate">
-                    {user?.email || "No email on file"}
-                  </p>
+
                   <div className="mt-2 flex flex-wrap items-center gap-1.5 sm:gap-2 text-[11px] sm:text-xs">
                     <span className="rounded-md bg-stone-100 dark:bg-stone-800 px-2 py-0.5 font-semibold text-stone-700 dark:text-stone-300 uppercase tracking-wider">
                       {`Role: ${profileRoleLabel}`}
@@ -819,11 +818,7 @@ export default function Settings() {
                 <h3 className="text-base font-bold text-stone-900 dark:text-stone-100">
                   Personal & Account Information
                 </h3>
-                {/* <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                  {isSpaContext
-                    ? "Current Spa receptionist identity and authorized communication credentials."
-                    : "Current receptionist identity and authorized communication credentials."}
-                </p> */}
+
               </div>
 
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -916,14 +911,12 @@ export default function Settings() {
                       minLength={2}
                       maxLength={100}
                       disabled={profileSaving}
-                      placeholder="e.g. Amit Patil"
+                      placeholder="Enter your name"
                       aria-invalid={Boolean(profileFieldErrors.full_name)}
                       className={`${INPUT_STYLES.base} ${profileFieldErrors.full_name ? "border-red-500 focus:border-red-500" : ""}`}
                     />
                     {profileFieldErrors.full_name && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{profileFieldErrors.full_name}</p>}
-                    <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
-                      Minimum 2 characters. Displayed on header and order logs.
-                    </p>
+
                   </div>
 
                   <div>
@@ -939,16 +932,14 @@ export default function Settings() {
                         required
                         maxLength={150}
                         disabled={profileSaving}
-                        placeholder="e.g. receptionist@example.com"
+                        placeholder="Enter your email address"
                         aria-invalid={Boolean(profileFieldErrors.email)}
                         className={`${INPUT_STYLES.base} ${profileFieldErrors.email ? "border-red-500 focus:border-red-500" : ""}`}
                       />
                       <Mail size={16} className="pointer-events-none absolute right-3 top-2.5 text-stone-400" />
                     </div>
                     {profileFieldErrors.email && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{profileFieldErrors.email}</p>}
-                    <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
-                      Authorized email address used for signing in.
-                    </p>
+
                   </div>
                 </div>
 
@@ -966,21 +957,19 @@ export default function Settings() {
                         onChange={handleProfileChange}
                         maxLength={10}
                         disabled={profileSaving}
-                        placeholder="e.g. 9876543210"
+                        placeholder="Enter your mobile number"
                         aria-invalid={Boolean(profileFieldErrors.phone)}
                         className={`${INPUT_STYLES.base} ${profileFieldErrors.phone ? "border-red-500 focus:border-red-500" : ""}`}
                       />
                       <Phone size={16} className="pointer-events-none absolute right-3 top-2.5 text-stone-400" />
                     </div>
                     {profileFieldErrors.phone && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{profileFieldErrors.phone}</p>}
-                    <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
-                      10-digit Indian mobile number (starting with 6, 7, 8, or 9).
-                    </p>
+
                   </div>
 
                   <div>
                     <label className="mb-1.5 block text-xs font-bold uppercase tracking-wider text-stone-500 dark:text-stone-400">
-                      Operational Role (Read-Only)
+                      Operational Role
                     </label>
                     <input
                       type="text"
@@ -988,9 +977,7 @@ export default function Settings() {
                       disabled
                       className="w-full rounded-lg border border-stone-200 dark:border-stone-800 bg-stone-100 dark:bg-[#151D29] px-3 py-2 text-sm text-stone-500 dark:text-stone-400 cursor-not-allowed"
                     />
-                    <p className="mt-1 text-[11px] text-stone-400 dark:text-stone-500">
-                      Role assignments are governed by system administrators.
-                    </p>
+
                   </div>
                 </div>
 
@@ -1044,15 +1031,13 @@ export default function Settings() {
                               : "Establishment Profile"}
                     </span>
                   </h3>
-                  <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                    Public property contact information used on guest folios and module settings.
-                  </p>
+
                 </div>
                 {isManager && !bizLoading && (
                   <button
                     type="button"
                     onClick={() => setBizEditing(true)}
-                    className={BUTTON_VARIANTS.secondary}
+                    className={BUTTON_VARIANTS.primary}
                   >
                     <Edit3 size={14} />
                     <span>{bizProfile?.business_name ? "Edit Property Details" : "Configure Property"}</span>
@@ -1137,7 +1122,7 @@ export default function Settings() {
                     <span>Check-in / Check-out Policy</span>
                   </h3>
                   <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">
-                    Property-level default timings (Asia/Kolkata), grace period, and late checkout fee. Individual Villas and Units can override these defaults.
+                    Property-level default timings (Asia/Kolkata), a 30–60 minute grace period, and late checkout fee. Individual Villas and Units can override these defaults.
                   </p>
                 </div>
                 {isManager && !villaPolicyLoading && !villaPolicyEditing && (
@@ -1147,7 +1132,7 @@ export default function Settings() {
                       setVillaPolicyError("");
                       setVillaPolicyEditing(true);
                     }}
-                    className={BUTTON_VARIANTS.secondary}
+                    className={BUTTON_VARIANTS.primary}
                   >
                     <Edit3 size={14} />
                     <span>Edit Policy</span>
@@ -1205,8 +1190,8 @@ export default function Settings() {
                       </label>
                       <input
                         type="number"
-                        min={0}
-                        max={720}
+                        min={30}
+                        max={60}
                         step={1}
                         required
                         value={villaPolicyForm.late_checkout_grace_minutes}

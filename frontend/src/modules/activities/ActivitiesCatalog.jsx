@@ -110,6 +110,8 @@ export default function ActivitiesCatalog() {
   const [formError, setFormError] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [saving, setSaving] = useState(false);
+  const [activityImageFile, setActivityImageFile] = useState(null);
+  const [activityImagePreview, setActivityImagePreview] = useState("");
 
   // Detail Modal (Overview | Resources | Media)
   const [detailAct, setDetailAct] = useState(null);
@@ -174,21 +176,53 @@ export default function ActivitiesCatalog() {
       setFormOpen(true);
       setEditingAct(null);
       setForm(INITIAL_FORM);
+      setActivityImageFile(null);
+      setActivityImagePreview("");
       searchParams.delete("new");
       setSearchParams(searchParams, { replace: true });
     }
   }, [searchParams, setSearchParams]);
 
+  useEffect(() => {
+    if (!activityImagePreview.startsWith("blob:")) return undefined;
+    return () => URL.revokeObjectURL(activityImagePreview);
+  }, [activityImagePreview]);
+
+  useEffect(() => {
+    if (!formOpen || !form.name.trim()) return undefined;
+    const activityName = form.name.trim();
+    if (editingAct && activityName === String(editingAct.name || "").trim()) return undefined;
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await activitiesApi.suggestCode(activityName);
+        const suggestedCode = response.data?.activity_code || "";
+        setForm((previous) => previous.name.trim() === activityName
+          ? { ...previous, activity_code: suggestedCode }
+          : previous);
+      } catch {
+        // Keep the code blank; the API will return the actionable error on save.
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [form.name, formOpen, editingAct]);
+
   const openCreate = () => {
     setEditingAct(null);
     setForm(INITIAL_FORM);
+    setActivityImageFile(null);
+    setActivityImagePreview("");
     setFormError("");
     setFieldErrors({});
     setFormOpen(true);
   };
 
   const openEdit = (act) => {
+    // The detail dialog is rendered after the form dialog. Close it first so it
+    // cannot cover the edit form when both dialogs are toggled from its button.
+    setDetailAct(null);
     setEditingAct(act);
+    setActivityImageFile(null);
+    setActivityImagePreview("");
     setForm({
       name: act.name || "",
       activity_code: act.activity_code || "",
@@ -292,21 +326,58 @@ export default function ActivitiesCatalog() {
     };
 
     setSaving(true);
+    let savedActivityId = editingAct?.id;
+    let activitySaved = false;
     try {
       if (editingAct) {
         await activitiesApi.update(editingAct.id, payload);
-        showSuccess(`Activity "${payload.name}" updated.`);
+        savedActivityId = editingAct.id;
       } else {
-        await activitiesApi.create(payload);
-        showSuccess(`Activity "${payload.name}" created.`);
+        const response = await activitiesApi.create(payload);
+        savedActivityId = response.data?.id;
       }
+      activitySaved = true;
+      if (activityImageFile && savedActivityId) {
+        await activitiesApi.uploadMedia(savedActivityId, activityImageFile, "cover");
+      }
+      showSuccess(`Activity "${payload.name}" ${editingAct ? "updated" : "created"}.`);
       setFormOpen(false);
+      setActivityImageFile(null);
+      setActivityImagePreview("");
       await loadActivities();
     } catch (err) {
-      setFormError(actError(err));
+      if (activitySaved) {
+        // Keep the saved activity in edit mode so an image upload can be retried
+        // without creating a duplicate activity.
+        if (!editingAct && savedActivityId) {
+          setEditingAct({ id: savedActivityId, name: payload.name });
+        }
+        setFormError(`Activity saved, but the photo could not be uploaded: ${actError(err)}`);
+        await loadActivities();
+      } else {
+        setFormError(actError(err));
+      }
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleActivityImageChange = (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setFormError("");
+    if (!/^image\/(jpeg|png|webp)$/.test(file.type)) {
+      setFormError("Choose a JPG, PNG, or WebP image.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setFormError("Activity images must be 5 MB or smaller.");
+      event.target.value = "";
+      return;
+    }
+    setActivityImageFile(file);
+    setActivityImagePreview(URL.createObjectURL(file));
   };
 
   const handleToggleStatus = async (act) => {
@@ -601,7 +672,6 @@ export default function ActivitiesCatalog() {
     <div className="space-y-4">
       <PageHeader
         title="Catalogue"
-        description="Manage resort activities, resources for Time Slot reservations, waiver & age rules, and activity photos."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -915,7 +985,16 @@ export default function ActivitiesCatalog() {
                 type="text"
                 required
                 value={form.name}
-                onChange={(e) => { setForm({ ...form, name: e.target.value }); setFieldErrors((p) => ({ ...p, name: "" })); }}
+                onChange={(e) => {
+                  const name = e.target.value;
+                  const unchangedEditName = editingAct && name.trim() === String(editingAct.name || "").trim();
+                  setForm((previous) => ({
+                    ...previous,
+                    name,
+                    activity_code: unchangedEditName ? editingAct.activity_code : "",
+                  }));
+                  setFieldErrors((previous) => ({ ...previous, name: "", activity_code: "" }));
+                }}
                 placeholder="e.g. Morning Yoga, Tennis Court"
                 aria-invalid={Boolean(fieldErrors.name)}
                 className={`${INPUT_STYLES.base} ${fieldErrors.name ? "border-red-500 focus:border-red-500" : ""}`}
@@ -929,12 +1008,13 @@ export default function ActivitiesCatalog() {
               <input
                 type="text"
                 required
+                readOnly
                 value={form.activity_code}
-                onChange={(e) => { setForm({ ...form, activity_code: e.target.value }); setFieldErrors((p) => ({ ...p, activity_code: "" })); }}
-                placeholder="e.g. ACT-YOGA"
+                placeholder={form.name.trim() ? "Generating code..." : "Enter activity name first"}
                 aria-invalid={Boolean(fieldErrors.activity_code)}
-                className={`${INPUT_STYLES.base} font-mono uppercase ${fieldErrors.activity_code ? "border-red-500 focus:border-red-500" : ""}`}
+                className={`${INPUT_STYLES.base} bg-stone-50 font-mono uppercase read-only:cursor-default dark:bg-[#151D29] ${fieldErrors.activity_code ? "border-red-500 focus:border-red-500" : ""}`}
               />
+
               {fieldErrors.activity_code && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{fieldErrors.activity_code}</p>}
             </div>
             <div>
@@ -977,6 +1057,36 @@ export default function ActivitiesCatalog() {
                 placeholder="e.g. Wellness Pavilion"
                 className={INPUT_STYLES.base}
               />
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] p-3">
+            <label className="mb-2 block text-xs font-bold text-stone-700 dark:text-stone-300">
+              Activity Photo
+            </label>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="h-24 w-36 shrink-0 overflow-hidden rounded-lg border border-[#E5E9F0] dark:border-[#1E293B]">
+                <ActivityCoverImage
+                  src={activityImagePreview || editingAct?.cover_image_url}
+                  alt={form.name || "Activity photo preview"}
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp"
+                  onChange={handleActivityImageChange}
+                  className="block w-full text-xs text-stone-600 file:mr-3 file:rounded-lg file:border-0 file:bg-amber-500 file:px-3 file:py-2 file:font-semibold file:text-stone-950 hover:file:bg-amber-400 dark:text-stone-300"
+                />
+                <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
+                  JPG, PNG, or WebP up to 5 MB. The photo is saved as the activity cover.
+                </p>
+                {activityImageFile && (
+                  <p className="mt-1 truncate text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                    Selected: {activityImageFile.name}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
 

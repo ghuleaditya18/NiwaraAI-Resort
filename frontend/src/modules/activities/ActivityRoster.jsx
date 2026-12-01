@@ -270,8 +270,7 @@ export default function ActivityRoster() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Session Roster & Attendance"
-        description="Track live session participants, verify signed waivers, record check-in attendance, and print daily rosters."
+        title="Session Roster"
         actions={
           <button
             type="button"

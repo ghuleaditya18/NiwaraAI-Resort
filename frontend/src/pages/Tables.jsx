@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import {
   Armchair,
@@ -29,6 +30,7 @@ import StatCard from "../components/StatCard";
 import Pagination from "../components/Pagination";
 import BulkSelectionBar from "../components/BulkSelectionBar";
 import useBulkSelection from "../hooks/useBulkSelection";
+import { cancelDiningSession, closeDiningSession, createDiningSessionBill, getActiveDiningSessionForTable } from "../services/diningSessionService";
 
 const EMPTY_FORM = {
   table_number: "",
@@ -51,7 +53,9 @@ const getErrorMessage = (error) => {
 };
 
 export default function Tables() {
-  const { showSuccess, showUpdate, showDelete, showError, confirm } = useNotification();
+  const navigate = useNavigate();
+  const { showSuccess, showUpdate, showDelete, showError, confirm } =
+    useNotification();
   const [tables, setTables] = useState([]);
   const { selectedIds, toggle, toggleMany, clear } = useBulkSelection();
 
@@ -69,6 +73,9 @@ export default function Tables() {
   const [viewingTable, setViewingTable] = useState(null);
   const [viewLoading, setViewLoading] = useState(false);
   const [viewError, setViewError] = useState("");
+  const [viewingSession, setViewingSession] = useState(null);
+  const [sessionGstRate, setSessionGstRate] = useState("");
+  const [sessionActionLoading, setSessionActionLoading] = useState(false);
 
   // Search and filter
   const [search, setSearch] = useState("");
@@ -233,12 +240,17 @@ export default function Tables() {
   const openViewModal = async (table) => {
     setShowViewModal(true);
     setViewingTable(null);
+    setViewingSession(null);
     setViewError("");
     setViewLoading(true);
 
     try {
-      const data = await getTableById(table.id);
+      const [data, session] = await Promise.all([
+        getTableById(table.id),
+        getActiveDiningSessionForTable(table.id),
+      ]);
       setViewingTable(data);
+      setViewingSession(session);
     } catch (error) {
       setViewError(getErrorMessage(error));
     } finally {
@@ -249,7 +261,53 @@ export default function Tables() {
   const closeViewModal = () => {
     setShowViewModal(false);
     setViewingTable(null);
+    setViewingSession(null);
+    setSessionGstRate("");
     setViewError("");
+  };
+
+  const handleRequestSessionBill = async () => {
+    if (!viewingSession?.id || sessionGstRate === "") return;
+    setSessionActionLoading(true);
+    try {
+      const result = await createDiningSessionBill(viewingSession.id, sessionGstRate);
+      setViewingSession(result.session || await getActiveDiningSessionForTable(viewingSession.table_id));
+      showSuccess("Consolidated dining session bill created.", "Bill Requested");
+    } catch (error) {
+      showError(getErrorMessage(error), "Could Not Request Bill");
+    } finally {
+      setSessionActionLoading(false);
+    }
+  };
+
+  const handleCloseSession = async () => {
+    if (!viewingSession?.id) return;
+    setSessionActionLoading(true);
+    try {
+      await closeDiningSession(viewingSession.id);
+      showSuccess("Dining session closed and table released.", "Session Closed");
+      closeViewModal();
+      await loadTables();
+    } catch (error) {
+      showError(getErrorMessage(error), "Could Not Close Session");
+    } finally {
+      setSessionActionLoading(false);
+    }
+  };
+
+  const handleCancelSession = async () => {
+    if (!viewingSession?.id) return;
+    setSessionActionLoading(true);
+    try {
+      await cancelDiningSession(viewingSession.id);
+      showSuccess("Empty dining session cancelled and table released.", "Session Cancelled");
+      closeViewModal();
+      await loadTables();
+    } catch (error) {
+      showError(getErrorMessage(error), "Could Not Cancel Session");
+    } finally {
+      setSessionActionLoading(false);
+    }
   };
 
   // ==========================================
@@ -278,7 +336,10 @@ export default function Tables() {
         previous.map((item) => (item.id === table.id ? updatedTable : item)),
       );
 
-      showUpdate(`Table ${table.table_number} ${action}d successfully.`, "Table Status Updated");
+      showUpdate(
+        `Table ${table.table_number} ${action}d successfully.`,
+        "Table Status Updated",
+      );
     } catch (error) {
       showError(getErrorMessage(error), "Update Failed");
     }
@@ -303,7 +364,10 @@ export default function Tables() {
       await deleteTable(table.id);
 
       setTables((previous) => previous.filter((item) => item.id !== table.id));
-      showDelete(`Table ${table.table_number} deleted successfully.`, "Table Deleted");
+      showDelete(
+        `Table ${table.table_number} deleted successfully.`,
+        "Table Deleted",
+      );
     } catch (error) {
       showError(getErrorMessage(error), "Delete Failed");
     }
@@ -318,13 +382,27 @@ export default function Tables() {
       variant: "danger",
     });
     if (!confirmed) return;
-    const results = await Promise.allSettled(targets.map((table) => deleteTable(table.id)));
-    const deletedIds = targets.filter((_, index) => results[index].status === "fulfilled").map((table) => table.id);
-    setTables((previous) => previous.filter((table) => !deletedIds.includes(table.id)));
+    const results = await Promise.allSettled(
+      targets.map((table) => deleteTable(table.id)),
+    );
+    const deletedIds = targets
+      .filter((_, index) => results[index].status === "fulfilled")
+      .map((table) => table.id);
+    setTables((previous) =>
+      previous.filter((table) => !deletedIds.includes(table.id)),
+    );
     clear();
     const failed = results.length - deletedIds.length;
-    if (deletedIds.length) showDelete(`${deletedIds.length} table(s) deleted successfully.`, "Tables Deleted");
-    if (failed) showError(`${failed} table(s) could not be deleted. Refresh and review those records.`, "Some Deletions Failed");
+    if (deletedIds.length)
+      showDelete(
+        `${deletedIds.length} table(s) deleted successfully.`,
+        "Tables Deleted",
+      );
+    if (failed)
+      showError(
+        `${failed} table(s) could not be deleted. Refresh and review those records.`,
+        "Some Deletions Failed",
+      );
   };
 
   // ==========================================
@@ -403,14 +481,21 @@ export default function Tables() {
       </div>
 
       {/* TABLE LIST CONTAINER */}
-      <BulkSelectionBar count={selectedIds.size} onDelete={handleDeleteSelected} onClear={clear} />
+      <BulkSelectionBar
+        count={selectedIds.size}
+        onDelete={handleDeleteSelected}
+        onClear={clear}
+      />
       <div className="w-full max-w-4xl overflow-hidden rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-white dark:bg-[#101722] shadow-xs">
         {/* SEARCH AND FILTER */}
         <div className="flex flex-col gap-3 border-b border-[#E5E9F0] dark:border-[#1E293B] px-4 py-3 md:flex-row md:items-center md:justify-between">
           <div>
-            <h2 className="text-sm sm:text-base font-bold text-stone-900 dark:text-stone-100">Restaurant Tables</h2>
+            <h2 className="text-sm sm:text-base font-bold text-stone-900 dark:text-stone-100">
+              Restaurant Tables
+            </h2>
             <p className="mt-0.5 text-xs text-stone-500 dark:text-[#8A9AB2]">
-              {filteredTables.length} {filteredTables.length === 1 ? "table" : "tables"} found
+              {filteredTables.length}{" "}
+              {filteredTables.length === 1 ? "table" : "tables"} found
             </p>
           </div>
 
@@ -466,7 +551,22 @@ export default function Tables() {
             </colgroup>
             <thead className="bg-stone-50/80 dark:bg-[#151D29] text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-[#8A9AB2]">
               <tr>
-                <th className="w-10 px-3 py-2.5 text-center"><input type="checkbox" aria-label="Select all tables on this page" checked={paginatedTables.length > 0 && paginatedTables.every((table) => selectedIds.has(table.id))} onChange={() => toggleMany(paginatedTables.map((table) => table.id))} className="h-4 w-4 accent-amber-500" /></th>
+                <th className="w-10 px-3 py-2.5 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all tables on this page"
+                    checked={
+                      paginatedTables.length > 0 &&
+                      paginatedTables.every((table) =>
+                        selectedIds.has(table.id),
+                      )
+                    }
+                    onChange={() =>
+                      toggleMany(paginatedTables.map((table) => table.id))
+                    }
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </th>
                 <th className="px-3 py-2.5">Table Number</th>
                 <th className="px-3 py-2.5">Capacity</th>
                 <th className="px-3 py-2.5">Occupancy Status</th>
@@ -498,15 +598,28 @@ export default function Tables() {
                 paginatedTables.map((table) => {
                   const isOccupied = table.status?.toLowerCase() === "occupied";
                   return (
-                    <tr key={table.id} className="transition hover:bg-stone-50/70 dark:hover:bg-[#151D29]/60">
-                      <td className="w-10 px-3 py-2 text-center"><input type="checkbox" aria-label={`Select table ${table.table_number}`} checked={selectedIds.has(table.id)} onChange={() => toggle(table.id)} className="h-4 w-4 accent-amber-500" /></td>
+                    <tr
+                      key={table.id}
+                      className="transition hover:bg-stone-50/70 dark:hover:bg-[#151D29]/60"
+                    >
+                      <td className="w-10 px-3 py-2 text-center">
+                        <input
+                          type="checkbox"
+                          aria-label={`Select table ${table.table_number}`}
+                          checked={selectedIds.has(table.id)}
+                          onChange={() => toggle(table.id)}
+                          className="h-4 w-4 accent-amber-500"
+                        />
+                      </td>
                       <td className="px-3 py-2">
                         <div className="flex items-center gap-2.5">
-                          <div className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
-                            isOccupied
-                              ? "bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/60"
-                              : "bg-[#FFF7E8] text-[#9A3412] border-[#FFEDD5] dark:bg-[#30251C] dark:text-[#FFB02E] dark:border-[#9A3412]/40"
-                          }`}>
+                          <div
+                            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border ${
+                              isOccupied
+                                ? "bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/60"
+                                : "bg-[#FFF7E8] text-[#9A3412] border-[#FFEDD5] dark:bg-[#30251C] dark:text-[#FFB02E] dark:border-[#9A3412]/40"
+                            }`}
+                          >
                             <Armchair size={15} />
                           </div>
 
@@ -514,16 +627,16 @@ export default function Tables() {
                             <p className="font-semibold text-stone-900 dark:text-stone-100 leading-tight">
                               Table {table.table_number}
                             </p>
-                            <p className="text-[11px] text-stone-400 dark:text-[#8A9AB2]">
-                              ID: {table.id}
-                            </p>
                           </div>
                         </div>
                       </td>
 
                       <td className="px-3 py-2 text-xs sm:text-sm text-stone-600 dark:text-stone-300 whitespace-nowrap">
                         <span className="inline-flex items-center gap-1.5 font-medium">
-                          <Users size={14} className="text-stone-400 dark:text-[#8A9AB2]" />
+                          <Users
+                            size={14}
+                            className="text-stone-400 dark:text-[#8A9AB2]"
+                          />
                           {table.capacity} seats
                         </span>
                       </td>
@@ -536,7 +649,9 @@ export default function Tables() {
                               : "bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/60"
                           }`}
                         >
-                          <span className={`h-1.5 w-1.5 rounded-full ${isOccupied ? "bg-amber-500" : "bg-emerald-500"}`} />
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${isOccupied ? "bg-amber-500" : "bg-emerald-500"}`}
+                          />
                           <span>{table.status}</span>
                         </span>
                       </td>
@@ -634,7 +749,7 @@ export default function Tables() {
               name="table_number"
               value={form.table_number}
               onChange={handleChange}
-              placeholder="e.g. 1, T-02, VIP-1"
+              placeholder="Enter table number"
               required
               maxLength={20}
             />
@@ -665,7 +780,8 @@ export default function Tables() {
                   <option value="Occupied">Occupied</option>
                 </select>
                 <p className="mt-1 text-xs text-stone-500 dark:text-[#8A9AB2]">
-                  Tables with active dining orders cannot be manually marked Available.
+                  Tables with active dining orders cannot be manually marked
+                  Available.
                 </p>
               </div>
             )}
@@ -701,6 +817,7 @@ export default function Tables() {
           title="Table Details"
           subtitle="Dining seating specifications and live state."
           onClose={closeViewModal}
+          size="lg"
         >
           {viewLoading ? (
             <p className="py-10 text-center text-sm text-stone-500">
@@ -710,6 +827,7 @@ export default function Tables() {
             <ErrorBox message={viewError} />
           ) : (
             viewingTable && (
+              <div className="space-y-4">
               <div className="grid grid-cols-1 gap-5 sm:grid-cols-2">
                 <DetailItem label="Table ID" value={viewingTable.id} />
 
@@ -733,6 +851,41 @@ export default function Tables() {
                   value={viewingTable.is_active ? "Active" : "Inactive"}
                 />
               </div>
+              {viewingSession && (
+                <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">Active Dining Session</p>
+                      <h3 className="mt-1 text-sm font-bold text-stone-900 dark:text-white">{viewingSession.session_reference}</h3>
+                      <p className="mt-1 text-xs text-stone-600 dark:text-stone-400">{viewingSession.customer_name} · {viewingSession.guest_count} guest(s) · Opened {viewingSession.opened_at ? new Date(viewingSession.opened_at).toLocaleString() : "—"}</p>
+                      <p className="mt-1 text-xs text-stone-600 dark:text-stone-400">{viewingSession.total_orders} order(s) · {viewingSession.active_orders} active · {viewingSession.served_orders} served · {new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(Number(viewingSession.session_subtotal || 0))} current subtotal</p>
+                    </div>
+                    {viewingSession.status === "Open" && (
+                      <button type="button" onClick={() => navigate("/orders", { state: { diningSession: viewingSession } })} className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400">Add Order</button>
+                    )}
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {(viewingSession.orders || []).map((order) => (
+                      <button type="button" key={order.id} onClick={() => navigate("/orders", { state: { openOrderId: order.id } })} className="flex w-full items-center justify-between rounded-lg bg-white px-3 py-2 text-left text-xs dark:bg-[#151D29]">
+                        <span className="font-semibold text-stone-800 dark:text-stone-200">{order.order_number}</span>
+                        <span className="text-stone-500">{order.status} · {order.items_count} item(s)</span>
+                      </button>
+                    ))}
+                  </div>
+                  {viewingSession.invoice_id && (
+                    <button type="button" onClick={() => navigate("/invoices")} className="mt-3 text-xs font-bold text-amber-800 underline dark:text-amber-300">Open consolidated invoice {viewingSession.invoice_number}</button>
+                  )}
+                  {!viewingSession.invoice_id && viewingSession.status === "Open" && (
+                    <div className="mt-3 flex flex-wrap items-end gap-2 border-t border-amber-200 pt-3 dark:border-amber-900/60">
+                      <label className="text-xs font-semibold text-stone-700 dark:text-stone-300">GST rate (%)<input type="number" min="0" max="100" step="0.01" value={sessionGstRate} onChange={(event) => setSessionGstRate(event.target.value)} className="mt-1 block w-28 rounded-lg border border-stone-300 bg-white px-2.5 py-1.5 text-sm dark:border-stone-700 dark:bg-[#151D29]" placeholder="Enter rate" /></label>
+                      <button type="button" disabled={sessionActionLoading || sessionGstRate === "" || (viewingSession.orders || []).some((order) => !["Served", "Completed", "Cancelled"].includes(order.status))} onClick={handleRequestSessionBill} className="rounded-lg bg-stone-900 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">Request Bill</button>
+                    </div>
+                  )}
+                  {viewingSession.invoice_id && <div className="mt-3 border-t border-amber-200 pt-3 dark:border-amber-900/60"><button type="button" disabled={sessionActionLoading || viewingSession.payment_status !== "Paid"} onClick={handleCloseSession} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-bold text-white disabled:opacity-50">{sessionActionLoading ? "Closing..." : "Close Dining Session & Release Table"}</button>{viewingSession.payment_status !== "Paid" && <p className="mt-1 text-[11px] text-stone-500">Settle the consolidated invoice before closing this session.</p>}</div>}
+                  {!viewingSession.invoice_id && viewingSession.status === "Open" && (viewingSession.orders || []).every((order) => order.status === "Cancelled") && <button type="button" disabled={sessionActionLoading} onClick={handleCancelSession} className="mt-3 rounded-lg border border-red-300 px-3 py-2 text-xs font-bold text-red-700 disabled:opacity-50">Cancel Empty Session</button>}
+                </section>
+              )}
+              </div>
             )
           )}
         </ModalShell>
@@ -745,14 +898,14 @@ export default function Tables() {
 // REUSABLE COMPONENTS
 // ==========================================
 
-function ModalShell({ title, subtitle, onClose, children }) {
+function ModalShell({ title, subtitle, onClose, children, size = "sm" }) {
   return (
     <Modal
       isOpen={true}
       title={title}
       subtitle={subtitle}
       onClose={onClose}
-      size="sm"
+      size={size}
     >
       {children}
     </Modal>

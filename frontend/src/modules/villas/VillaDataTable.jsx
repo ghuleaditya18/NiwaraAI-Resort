@@ -35,6 +35,8 @@ export default function VillaDataTable({
   headerActions = null,
   pagination = null,
   tableMinWidth = "min-w-full",
+  compact = false,
+  containerClassName = "",
   onRowClick = null,
   renderExpandedRow = null,
   // ── checkbox / bulk-select props ──
@@ -73,9 +75,9 @@ export default function VillaDataTable({
   const totalCols = columns.length + (selectable ? 1 : 0);
 
   return (
-    <div className={TABLE_STYLES.container}>
+    <div className={`${TABLE_STYLES.container} ${containerClassName}`}>
       {(title || headerActions) && (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-[#E5E9F0] dark:border-[#1E293B] px-5 py-4">
+        <div className={`flex flex-col sm:flex-row sm:items-center justify-between ${compact ? "gap-2 px-4 py-3" : "gap-3 px-5 py-4"} border-b border-[#E5E9F0] dark:border-[#1E293B]`}>
           <div className="min-w-0">
             {title && (
               <h2 className="text-base font-bold text-[#172033] dark:text-[#F8FAFC] truncate">
@@ -93,7 +95,7 @@ export default function VillaDataTable({
       )}
 
       <div className="w-full overflow-x-auto">
-        <table className={`w-full ${tableMinWidth} border-collapse text-left`}>
+        <table className={`${compact ? "w-max" : "w-full"} ${tableMinWidth} border-collapse text-left`}>
           <colgroup>
             {selectable && <col className="w-10" />}
             {columns.map((col) => (
@@ -121,7 +123,7 @@ export default function VillaDataTable({
                   <th
                     key={col.key}
                     scope="col"
-                    className={`whitespace-nowrap px-4 py-3 text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#8A9AB2] ${alignClass} ${col.headerClassName || ""}`}
+                    className={`whitespace-nowrap ${compact ? "px-3 py-2" : "px-4 py-3"} text-xs font-semibold uppercase tracking-wider text-[#64748B] dark:text-[#8A9AB2] ${alignClass} ${col.headerClassName || ""}`}
                   >
                     {col.label}
                   </th>
@@ -190,7 +192,7 @@ export default function VillaDataTable({
                         return (
                           <td
                             key={col.key}
-                            className={`px-4 py-3.5 align-middle text-sm text-[#172033] dark:text-[#F8FAFC] ${alignClass} ${col.cellClassName || ""}`}
+                            className={`${compact ? "px-3 py-2.5" : "px-4 py-3.5"} align-middle text-sm text-[#172033] dark:text-[#F8FAFC] ${alignClass} ${col.cellClassName || ""}`}
                           >
                             {col.render ? col.render(row) : row[col.key]}
                           </td>

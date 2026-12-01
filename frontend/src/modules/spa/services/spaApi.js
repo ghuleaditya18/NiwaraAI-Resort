@@ -74,6 +74,13 @@ export const spaApi = {
   getPayments: (params = {}) => api.get("/api/spa/payments", { params }),
   recordPayment: (invoiceId, data) => api.post(`/api/spa/payments/${invoiceId}`, data),
 
+  // Reports
+  getReports: (params = {}) => api.get("/api/spa/reports", { params }),
+  exportReportCsv: async (params = {}) => {
+    const res = await api.get("/api/spa/reports/export", { params, responseType: "blob" });
+    return res.data;
+  },
+
   // Customer & Staff Images
   uploadCustomerImage: (id, file) => {
     const fd = new FormData();

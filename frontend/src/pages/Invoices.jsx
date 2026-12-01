@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import {
   Receipt,
@@ -49,6 +50,7 @@ const PAYMENT_METHODS = ["UPI", "Net Banking", "Card", "Cash"];
 
 const EMPTY_PAYMENT = {
   payment_method: "UPI",
+  amount: "",
   reference_number: "",
 };
 
@@ -166,6 +168,9 @@ const savePdfFile = (blob, filename) => {
 // ==========================================
 
 export default function Invoices() {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const autoOpenedInvoiceId = useRef(null);
   const [invoices, setInvoices] = useState([]);
   const { selectedIds, toggle, toggleMany, clear } = useBulkSelection();
   const [payments, setPayments] = useState([]);
@@ -448,7 +453,7 @@ export default function Invoices() {
 
         const alreadyInvoiced = invoicedOrderIds.has(Number(order.id));
 
-        return normalizedStatus === "served" && !alreadyInvoiced;
+        return normalizedStatus === "served" && !order.dining_session_id && !alreadyInvoiced;
       }),
     [orders, invoicedOrderIds],
   );
@@ -498,7 +503,7 @@ export default function Invoices() {
   // VIEW INVOICE AND PREPARE PDF
   // ==========================================
 
-  const handleViewInvoice = async (invoice) => {
+  const handleViewInvoice = useCallback(async (invoice) => {
     setError("");
     setPdfError("");
     setPreparedPdf(null);
@@ -528,7 +533,15 @@ export default function Invoices() {
     } finally {
       setPdfPreparing(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const requestedId = location.state?.openInvoiceId;
+    if (!requestedId || loading || String(autoOpenedInvoiceId.current) === String(requestedId)) return;
+    autoOpenedInvoiceId.current = String(requestedId);
+    navigate(location.pathname, { replace: true, state: null });
+    handleViewInvoice({ id: Number(requestedId) });
+  }, [handleViewInvoice, location.pathname, location.state, loading, navigate]);
 
   const closeDetailsModal = () => {
     setShowDetailsModal(false);
@@ -712,8 +725,23 @@ export default function Invoices() {
   // ==========================================
 
   const openPaymentModal = (invoice) => {
+    const pendingPayment = payments.find(
+      (payment) => Number(payment.invoice_id) === Number(invoice.id)
+        && String(payment.status).toLowerCase() === "pending",
+    );
+    if (pendingPayment) {
+      showInfo(
+        "This invoice already has a pending payment. Open its details and mark that payment as paid before recording another.",
+        "Pending Payment Found",
+      );
+      handleViewInvoice(invoice);
+      return;
+    }
     setSelectedInvoice(invoice);
-    setPaymentForm(EMPTY_PAYMENT);
+    setPaymentForm({
+      ...EMPTY_PAYMENT,
+      amount: String(invoice.balance_due || invoice.total_amount || ""),
+    });
     setError("");
     setShowPaymentModal(true);
   };
@@ -731,18 +759,31 @@ export default function Invoices() {
     setError("");
 
     try {
-      await createPayment(selectedInvoice.id, {
+      const payment = await createPayment(selectedInvoice.id, {
         payment_method: paymentForm.payment_method,
+        amount: Number(paymentForm.amount),
         reference_number: paymentForm.reference_number.trim() || null,
       });
 
       setShowPaymentModal(false);
-      const msg = "Payment record created successfully. Payment is currently Pending.";
-      showSuccess(msg, "Payment Recorded");
+      showSuccess(
+        `${formatCurrency(payment.amount)} received via ${payment.payment_method}. Payment marked ${payment.status}.`,
+        "Payment Recorded",
+      );
 
       await loadData({ showLoader: false });
     } catch (err) {
-      setError(errorMessage(err));
+      const message = errorMessage(err);
+      if (err?.response?.status === 409 && message.toLowerCase().includes("pending payment")) {
+        setShowPaymentModal(false);
+        showInfo(
+          "This invoice already has a pending payment. Mark the existing payment as paid from its invoice details before recording another.",
+          "Pending Payment Found",
+        );
+        handleViewInvoice(selectedInvoice);
+      } else {
+        setError(message);
+      }
     } finally {
       setSaving(false);
     }
@@ -1045,8 +1086,7 @@ export default function Invoices() {
                           <Eye size={15} />
                         </button>
 
-                        {String(invoice.payment_status).toLowerCase() ===
-                          "pending" && (
+                        {["pending", "partially paid"].includes(String(invoice.payment_status).toLowerCase()) && (
                           <button
                             type="button"
                             onClick={() => openPaymentModal(invoice)}
@@ -1127,7 +1167,8 @@ export default function Invoices() {
               >
                 <option value="ALL">All Statuses</option>
                 <option value="PAID">Paid</option>
-                <option value="PENDING">Pending</option>
+              <option value="PENDING">Pending</option>
+              <option value="PARTIALLY PAID">Partially Paid</option>
                 <option value="FAILED">Failed</option>
               </select>
 
@@ -1358,6 +1399,26 @@ export default function Invoices() {
               <p className="mt-1 text-xl font-semibold text-stone-900 dark:text-white">
                 {formatCurrency(selectedInvoice.total_amount)}
               </p>
+              <p className="mt-3 text-xs text-stone-500">Outstanding Balance</p>
+              <p className="mt-1 text-lg font-semibold text-amber-700 dark:text-amber-300">
+                {formatCurrency(selectedInvoice.balance_due ?? selectedInvoice.total_amount)}
+              </p>
+            </div>
+
+            <div>
+              <label className="mb-2 block text-sm font-medium text-stone-900 dark:text-stone-100">
+                Payment Amount
+              </label>
+              <input
+                type="number"
+                min="0.01"
+                max={selectedInvoice.balance_due ?? selectedInvoice.total_amount}
+                step="0.01"
+                required
+                value={paymentForm.amount}
+                onChange={(event) => setPaymentForm((previous) => ({ ...previous, amount: event.target.value }))}
+                className="w-full rounded-lg border border-[#E5E9F0] dark:border-[#1E293B] bg-white dark:bg-[#151D29] text-stone-900 dark:text-white px-3 py-3 text-sm"
+              />
             </div>
 
             <div>
@@ -1403,8 +1464,7 @@ export default function Invoices() {
             </div>
 
             <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/40 p-3 text-xs text-amber-800 dark:text-amber-300">
-              Creating a payment record will initially set its status to
-              Pending. Mark it Paid only after confirming receipt.
+              Record payment only after the amount has been received. The payment and invoice will be marked Paid immediately, or Partially Paid if a balance remains.
             </div>
 
             <div className="flex justify-end gap-3 border-t border-[#E5E9F0] dark:border-[#1E293B] pt-4">

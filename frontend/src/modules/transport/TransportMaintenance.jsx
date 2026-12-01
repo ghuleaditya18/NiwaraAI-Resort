@@ -11,7 +11,7 @@ import { BUTTON_VARIANTS, CARD_STYLES, INPUT_STYLES } from "../../utils/themeTok
 import VillaDataTable from "../villas/VillaDataTable";
 import { kolkataTodayIso, transportApi, trnDate, trnError, trnMoney } from "./transportApi";
 
-const MAINTENANCE_TYPES = ["Routine Service", "Repair", "Inspection", "Tyre Replacement", "Insurance/Permit", "Breakdown", "Other"];
+const MAINTENANCE_TYPES = ["Routine Service", "Oil Change", "Repair", "Inspection", "Tyre Replacement", "Insurance/Permit", "Breakdown", "Other"];
 const MAINTENANCE_STATUSES = ["Scheduled", "In Progress", "Completed", "Cancelled"];
 
 const INITIAL_FORM = {

@@ -113,7 +113,6 @@ export default function VillasInventory() {
 
   const [modalState, setModalState] = useState(null);
   const [form, setForm] = useState({});
-  const [formError, setFormError] = useState("");
   const [validationErrors, setValidationErrors] = useState({});
   const [imageError, setImageError] = useState("");
   const [saving, setSaving] = useState(false);
@@ -161,7 +160,6 @@ export default function VillasInventory() {
       return;
     }
     setImageError("");
-    setFormError("");
     if (imagePreviewUrl && imagePreviewUrl.startsWith("blob:")) {
       URL.revokeObjectURL(imagePreviewUrl);
     }
@@ -217,7 +215,6 @@ export default function VillasInventory() {
   }, [activeTab, searchQuery, villaFilter, categoryFilter, hkFilter, blockTypeFilter]);
 
   const openModal = (type, item = null) => {
-    setFormError("");
     clearImageDraft();
     const mode = item ? "edit" : "create";
     if (type === "villa") {
@@ -285,7 +282,6 @@ export default function VillasInventory() {
     e.preventDefault();
     if (!modalState) return;
     const { type, mode, item } = modalState;
-    setFormError("");
     setValidationErrors({});
 
     try {
@@ -465,7 +461,7 @@ export default function VillasInventory() {
       setModalState(null);
       await loadAll();
     } catch (err) {
-      setFormError(villaError(err));
+      showError(villaError(err), "Could Not Save Changes");
     } finally {
       setSaving(false);
     }
@@ -2145,10 +2141,6 @@ export default function VillasInventory() {
         }
       >
         <form id="villas-inventory-modal-form" onSubmit={handleSaveModal} onChange={() => setValidationErrors({})} className="space-y-4">
-          {formError && (
-            <AlertBanner variant="error" message={formError} onDismiss={() => setFormError("")} />
-          )}
-
           {modalState?.type === "villa" && (
             <div className="grid grid-cols-1 gap-4">
               {renderImageUploader(

@@ -12,7 +12,9 @@ import Menu from "./pages/Menu";
 import Customers from "./pages/Customers";
 import Tables from "./pages/Tables";
 import Orders from "./pages/Orders";
+import OrderPayment from "./pages/OrderPayment";
 import Invoices from "./pages/Invoices";
+import Reports from "./pages/RestaurantReports";
 import Settings from "./pages/Settings";
 import Inventory from "./pages/Inventory";
 
@@ -23,6 +25,7 @@ import SpaServices from "./modules/spa/pages/SpaServices";
 import SpaCustomers from "./modules/spa/pages/SpaCustomers";
 import SpaStaff from "./modules/spa/pages/SpaStaff";
 import SpaInvoices from "./modules/spa/pages/SpaInvoices";
+import SpaReports from "./modules/spa/pages/SpaReports";
 import VillasDashboard from "./modules/villas/VillasDashboard";
 import VillasInventory from "./modules/villas/VillasInventory";
 import VillaBookings from "./modules/villas/VillaBookings";
@@ -100,12 +103,14 @@ function AppRoutes() {
       >
         <Route path="/" element={<Dashboard />} />
         <Route path="orders" element={<Orders />} />
+        <Route path="orders/payment/:orderId" element={<OrderPayment />} />
         <Route path="tables" element={<Tables />} />
         <Route path="menu" element={<Menu />} />
         <Route path="customers" element={<Customers />} />
         <Route path="staff" element={<Staff />} />
         <Route path="invoices" element={<Invoices />} />
         <Route path="inventory" element={<Inventory />} />
+        <Route path="reports" element={<Reports />} />
       </Route>
 
       {/* Spa Protected Routes */}
@@ -125,6 +130,7 @@ function AppRoutes() {
         <Route path="therapists" element={<Navigate to="/spa/staff" replace />} />
         <Route path="invoices" element={<SpaInvoices />} />
         <Route path="payments" element={<Navigate to="/spa/invoices?tab=transactions" replace />} />
+        <Route path="reports" element={<SpaReports />} />
       </Route>
 
       <Route path="/villas" element={

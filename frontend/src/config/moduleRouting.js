@@ -1,9 +1,11 @@
 const env = typeof import.meta !== "undefined" && import.meta.env ? import.meta.env : {};
 
 export const DEFAULT_API_BASE_URL = env.VITE_API_BASE_URL || "http://127.0.0.1:8000";
-export const VILLAS_API_BASE_URL = env.VITE_VILLAS_API_BASE_URL || "http://127.0.0.1:8001";
-export const PACKAGES_API_BASE_URL = env.VITE_PACKAGES_API_BASE_URL || "http://127.0.0.1:8002";
-export const ACTIVITIES_API_BASE_URL = env.VITE_ACTIVITIES_API_BASE_URL || "http://127.0.0.1:8003";
+// Compatibility aliases intentionally resolve to the single Resort API.
+// Module specific VITE URLs are no longer read.
+export const VILLAS_API_BASE_URL = DEFAULT_API_BASE_URL;
+export const PACKAGES_API_BASE_URL = DEFAULT_API_BASE_URL;
+export const ACTIVITIES_API_BASE_URL = DEFAULT_API_BASE_URL;
 
 const CONTEXT_ALIASES = Object.freeze({
   RESTAURANT: "RESTAURANT",
@@ -28,16 +30,10 @@ export function getModuleApiBaseUrl(
   context,
   {
     mainBaseUrl = DEFAULT_API_BASE_URL,
-    villasBaseUrl = VILLAS_API_BASE_URL,
-    packagesBaseUrl = PACKAGES_API_BASE_URL,
-    activitiesBaseUrl = ACTIVITIES_API_BASE_URL,
   } = {},
 ) {
   const normalized = normalizeModuleContext(context);
-  if (normalized === "VILLA") return villasBaseUrl;
-  if (normalized === "PACKAGE") return packagesBaseUrl;
-  if (normalized === "ACTIVITY") return activitiesBaseUrl;
-  if (normalized === "RESTAURANT" || normalized === "SPA" || normalized === "TRANSPORT") return mainBaseUrl;
+  if (normalized) return mainBaseUrl;
   throw new Error("Please select a valid business module before signing in.");
 }
 

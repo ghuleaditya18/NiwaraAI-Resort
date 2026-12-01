@@ -39,7 +39,7 @@ function RecentOrders({ orders = [], loading = false }) {
               <th className="px-3.5 py-2.5">Table</th>
               <th className="px-3.5 py-2.5">Items</th>
               <th className="px-3.5 py-2.5">Amount</th>
-              <th className="px-3.5 py-2.5">Workflow Status</th>
+              <th className="px-3.5 py-2.5">Status</th>
             </tr>
           </thead>
 

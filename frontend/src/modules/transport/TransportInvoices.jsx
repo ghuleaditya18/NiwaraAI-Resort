@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { CreditCard, Download, Eye, FilePlus2, Search } from "lucide-react";
+import { CreditCard, Eye, FilePlus2, Search } from "lucide-react";
 
 import AlertBanner from "../../components/AlertBanner";
 import Modal from "../../components/Modal";
@@ -9,14 +9,14 @@ import StatusBadge from "../../components/StatusBadge";
 import { useNotification } from "../../context/NotificationContext";
 import { BUTTON_VARIANTS, CARD_STYLES, INPUT_STYLES } from "../../utils/themeTokens";
 import VillaDataTable from "../villas/VillaDataTable";
-import { transportApi, trnDateTime, trnError, trnMoney } from "./transportApi";
+import { transportApi, trnError, trnMoney } from "./transportApi";
+import TransportInvoiceDialog from "./TransportInvoiceDialog";
 
 const PAYMENT_METHODS = ["Cash", "UPI", "Card", "Net Banking"];
-const PAYMENT_TYPES = ["Advance", "Partial", "Full", "Refund"];
 
 export default function TransportInvoices() {
   const [searchParams] = useSearchParams();
-  const { showSuccess, showError } = useNotification();
+  const { showSuccess } = useNotification();
   const preselectedBookingId = searchParams.get("bookingId") || "";
 
   const [invoices, setInvoices] = useState([]);
@@ -37,7 +37,7 @@ export default function TransportInvoices() {
   const [generating, setGenerating] = useState(false);
 
   const [payTarget, setPayTarget] = useState(null);
-  const [payForm, setPayForm] = useState({ amount: "", payment_method: "UPI", payment_type: "Full", reference_number: "" });
+  const [payForm, setPayForm] = useState({ amount: "", payment_method: "UPI", reference_number: "" });
   const [payError, setPayError] = useState("");
   const [paying, setPaying] = useState(false);
 
@@ -59,7 +59,7 @@ export default function TransportInvoices() {
       setInvoices(invRes.data?.items || []);
       setTotalRecords(invRes.data?.total ?? 0);
       setTotalPages(invRes.data?.total_pages ?? 1);
-      setUnbilledBookings((bkRes.data?.items || []).filter((b) => !b.invoice_id && b.status !== "Cancelled"));
+      setUnbilledBookings((bkRes.data?.items || []).filter((b) => !b.invoice_id && b.status === "Completed"));
     } catch (err) {
       setError(trnError(err));
     } finally {
@@ -104,35 +104,17 @@ export default function TransportInvoices() {
       const res = await transportApi.recordPayment(payTarget.id, {
         amount: Number(amt.toFixed(2)),
         payment_method: payForm.payment_method,
-        payment_type: payForm.payment_type,
+        payment_type: "Full",
         reference_number: payForm.reference_number.trim() || null,
       });
-      showSuccess(`${payForm.payment_type} of ${trnMoney(amt)} recorded.`);
+      showSuccess(`Full payment of ${trnMoney(amt)} recorded.`);
       setPayTarget(null);
-      if (detailInvoice?.id === payTarget.id && res.data?.invoice) {
-        setDetailInvoice(res.data.invoice);
-      }
+      if (res.data?.invoice) setDetailInvoice(res.data.invoice);
       await loadData();
     } catch (err) {
       setPayError(trnError(err));
     } finally {
       setPaying(false);
-    }
-  };
-
-  const handlePdf = async (inv) => {
-    try {
-      const blob = await transportApi.downloadInvoicePdf(inv.id);
-      const url = URL.createObjectURL(new Blob([blob], { type: "application/pdf" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${inv.invoice_number}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-    } catch (err) {
-      showError(trnError(err));
     }
   };
 
@@ -160,24 +142,20 @@ export default function TransportInvoices() {
       render: (inv) => (
         <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
           <button type="button" onClick={() => setDetailInvoice(inv)} className="p-1.5 rounded-lg text-stone-500 hover:text-amber-600 cursor-pointer" title="View invoice"><Eye size={15} /></button>
-          <button
-            type="button"
-            onClick={() => {
-              setPayTarget(inv);
-              setPayError("");
-              setPayForm({
-                amount: String(Number(inv.balance_due) > 0 ? inv.balance_due : inv.paid_amount),
-                payment_method: "UPI",
-                payment_type: Number(inv.balance_due) > 0 ? "Full" : "Refund",
-                reference_number: "",
-              });
-            }}
-            className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-600 cursor-pointer"
-            title="Record payment / refund"
-          >
-            <CreditCard size={15} />
-          </button>
-          <button type="button" onClick={() => handlePdf(inv)} className="p-1.5 rounded-lg text-stone-500 hover:text-sky-600 cursor-pointer" title="Download PDF"><Download size={15} /></button>
+          {Number(inv.balance_due) > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setPayTarget(inv);
+                setPayError("");
+                setPayForm({ amount: String(inv.balance_due), payment_method: "UPI", reference_number: "" });
+              }}
+              className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-600 cursor-pointer"
+              title="Record full payment"
+            >
+              <CreditCard size={15} />
+            </button>
+          )}
         </div>
       ),
     },
@@ -272,12 +250,7 @@ export default function TransportInvoices() {
               <span>Paid: <strong>{trnMoney(payTarget.paid_amount)}</strong></span>
               <span>Balance Due: <strong>{trnMoney(payTarget.balance_due)}</strong></span>
             </div>
-            <div>
-              <label className="block text-xs font-semibold mb-1">Transaction Type</label>
-              <select value={payForm.payment_type} onChange={(e) => setPayForm({ ...payForm, payment_type: e.target.value })} className={INPUT_STYLES.select}>
-                {PAYMENT_TYPES.map((t) => <option key={t} value={t}>{t}</option>)}
-              </select>
-            </div>
+            <p className="text-xs text-[#64748B] dark:text-[#8A9AB2]">Transport invoices are paid in one full payment.</p>
             <div>
               <label className="block text-xs font-semibold mb-1">Payment Method</label>
               <select value={payForm.payment_method} onChange={(e) => setPayForm({ ...payForm, payment_method: e.target.value })} className={INPUT_STYLES.select}>
@@ -286,7 +259,7 @@ export default function TransportInvoices() {
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Amount (INR) *</label>
-              <input type="number" step="0.01" min="0.01" required value={payForm.amount} onChange={(e) => setPayForm({ ...payForm, amount: e.target.value })} className={INPUT_STYLES.base} />
+              <input type="number" step="0.01" min="0.01" required readOnly value={payForm.amount} className={`${INPUT_STYLES.base} opacity-75`} />
             </div>
             <div>
               <label className="block text-xs font-semibold mb-1">Reference Number</label>
@@ -294,57 +267,13 @@ export default function TransportInvoices() {
             </div>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setPayTarget(null)} className={BUTTON_VARIANTS.secondary}>Cancel</button>
-              <button type="submit" disabled={paying} className={BUTTON_VARIANTS.primary}>{paying ? "Saving..." : "Record"}</button>
+              <button type="submit" disabled={paying} className={BUTTON_VARIANTS.success}>{paying ? "Saving..." : "Record Full Payment"}</button>
             </div>
           </form>
         )}
       </Modal>
 
-      {/* INVOICE DETAIL MODAL */}
-      <Modal isOpen={Boolean(detailInvoice)} onClose={() => setDetailInvoice(null)} title={detailInvoice?.invoice_number || ""} size="md">
-        {detailInvoice && (
-          <div className="space-y-4 text-xs">
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-              {[
-                ["Customer", `${detailInvoice.customer_name} (${detailInvoice.customer_phone || "—"})`],
-                ["Booking #", detailInvoice.booking_number],
-                ["Route", detailInvoice.pickup_location ? `${detailInvoice.pickup_location} → ${detailInvoice.drop_location}` : "—"],
-                ["Subtotal", trnMoney(detailInvoice.subtotal)],
-                [`GST (${detailInvoice.gst_rate}%)`, trnMoney(detailInvoice.gst_amount)],
-                ["Total Amount", trnMoney(detailInvoice.total_amount)],
-                ["Net Paid", trnMoney(detailInvoice.paid_amount)],
-                ["Balance Due", trnMoney(detailInvoice.balance_due)],
-                ["Status", detailInvoice.payment_status],
-              ].map(([k, val]) => (
-                <div key={k} className="rounded-xl bg-[#F8FAFC] dark:bg-[#151D29] border border-[#E5E9F0] dark:border-[#1E293B] p-2.5">
-                  <p className="text-[10px] font-bold uppercase text-[#8A9AB2]">{k}</p>
-                  <p className="mt-0.5 font-semibold">{val}</p>
-                </div>
-              ))}
-            </div>
-
-            {detailInvoice.payments?.length > 0 && (
-              <div>
-                <h4 className="font-bold uppercase text-[#8A9AB2] mb-2">Payment History</h4>
-                <div className="space-y-1.5">
-                  {detailInvoice.payments.map((p) => (
-                    <div key={p.id} className="flex items-center justify-between rounded-lg bg-[#F8FAFC] dark:bg-[#151D29] px-3 py-2">
-                      <span>{p.payment_type} · {p.payment_method} {p.reference_number ? `(${p.reference_number})` : ""}</span>
-                      <span className="font-bold tabular-nums">{trnMoney(p.amount)} · {trnDateTime(p.paid_at)}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 pt-2 border-t border-[#E5E9F0] dark:border-[#1E293B]">
-              <button type="button" onClick={() => handlePdf(detailInvoice)} className={BUTTON_VARIANTS.primary}>
-                <Download size={14} /> Download Tax Invoice PDF
-              </button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      {detailInvoice && <TransportInvoiceDialog invoice={detailInvoice} onClose={() => setDetailInvoice(null)} />}
     </div>
   );
 }

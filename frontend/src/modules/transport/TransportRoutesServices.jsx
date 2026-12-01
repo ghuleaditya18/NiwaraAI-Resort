@@ -34,7 +34,7 @@ const PRESET_LOCATIONS = [
   { name: "Mumbai Airport (BOM)", lat: 19.0896, lon: 72.8656 },
   { name: "Manohar International Airport (GOX)", lat: 15.7362, lon: 73.8617 },
   { name: "Dabolim Airport (GOI)", lat: 15.3808, lon: 73.8314 },
-  { name: "NewaraAI Resort Lobby (Goa)", lat: 15.4909, lon: 73.8278 },
+  { name: "NiwaraAI Resort Lobby (Goa)", lat: 15.4909, lon: 73.8278 },
   { name: "Madgaon Railway Station", lat: 15.2683, lon: 73.9721 },
 ];
 

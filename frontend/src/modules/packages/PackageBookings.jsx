@@ -552,8 +552,7 @@ export default function PackageBookings() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Package Bookings"
-        description="Book available packages with validity & blackout checks, immutable price snapshots, and lifecycle history."
+        title="Bookings"
         actions={
           <button
             type="button"

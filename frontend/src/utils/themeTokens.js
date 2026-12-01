@@ -1,5 +1,5 @@
 // ==========================================
-// DINEFLOW DESIGN TOKENS
+// NiwaraAI design tokens
 // Visual Reference: Nivara Hospitality Standard
 // Navigation: Dark Navy / Charcoal (#101722, #0D1420)
 // Workspace: Cool Light Grey (#F0F2F7)

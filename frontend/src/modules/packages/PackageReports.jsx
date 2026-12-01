@@ -88,6 +88,7 @@ export default function PackageReports() {
   const handleExportCsv = async () => {
     try {
       const blob = await packagesApi.exportReportCsv({
+        report_type: activeTab,
         start_date: filters.start_date || undefined,
         end_date: filters.end_date || undefined,
         package_id: filters.package_id || undefined,
@@ -98,11 +99,12 @@ export default function PackageReports() {
       const url = URL.createObjectURL(new Blob([blob], { type: "text/csv;charset=utf-8;" }));
       const link = document.createElement("a");
       link.href = url;
-      link.download = "packages-report.csv";
+      link.download = `packages-${activeTab}-report.csv`;
+      link.style.display = "none";
       document.body.appendChild(link);
       link.click();
       link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
       showSuccess("Packages report exported as CSV.");
     } catch (err) {
       showError(pkgError(err));
@@ -118,7 +120,7 @@ export default function PackageReports() {
       <PageHeader
         title="Reports"
         actions={
-          <button type="button" onClick={handleExportCsv} className={BUTTON_VARIANTS.secondary}>
+          <button type="button" onClick={handleExportCsv} className={BUTTON_VARIANTS.primary}>
             <Download size={15} />
             <span>Export CSV</span>
           </button>

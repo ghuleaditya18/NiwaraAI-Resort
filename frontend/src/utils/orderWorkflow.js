@@ -1,12 +1,13 @@
 // ==========================================
-// DINEFLOW ORDER WORKFLOW SPECIFICATION
-// Standard 5-Stage Operational Lifecycle:
+// NiwaraAI order workflow specification
+// Standard 6-Stage Operational Lifecycle:
 // 1. Ordered   -> Customer order has been placed (DB: Pending)
 // 2. Confirmed -> Staff/manager has accepted the order (DB: Confirmed)
-// 3. Ready     -> Kitchen has completed preparation (DB: Ready / Preparing)
-// 4. Served    -> Food delivered to customer table (DB: Served)
+// 3. Preparing -> Kitchen has started preparing the order (DB: Preparing)
+// 4. Ready     -> Kitchen has completed preparation (DB: Ready)
+// 5. Served    -> Food delivered to customer table (DB: Served)
 // [PAYMENT]    -> Financial settlement step
-// 5. Completed -> Full payment received & order closed (DB: Completed)
+// 6. Completed -> Full payment received & order closed (DB: Completed)
 //
 // Exception:
 // - Cancelled  -> Order terminated prematurely (DB: Cancelled)
@@ -28,33 +29,39 @@ export const ORDER_WORKFLOW_STAGES = [
     backendStatuses: ["Confirmed"],
   },
   {
+    key: "PREPARING",
+    label: "Preparing",
+    step: 3,
+    description: "Kitchen is preparing the order",
+    backendStatuses: ["Preparing"],
+  },
+  {
     key: "READY",
     label: "Ready",
-    step: 3,
+    step: 4,
     description: "Kitchen prepared & food ready",
-    backendStatuses: ["Ready", "Preparing"],
+    backendStatuses: ["Ready"],
   },
   {
     key: "SERVED",
     label: "Served",
-    step: 4,
+    step: 5,
     description: "Delivered to dining table",
     backendStatuses: ["Served"],
   },
   {
     key: "COMPLETED",
     label: "Completed",
-    step: 5,
+    step: 6,
     description: "Fully settled & closed",
     backendStatuses: ["Completed"],
   },
 ];
 
 /**
- * Normalizes any backend status into the 5 standard user-facing stage labels.
- * Removes all redundant "(Pending)", "(Confirmed)", "(Preparing)" qualifiers.
+ * Normalizes any backend status into the six standard user-facing stage labels.
  * @param {string} backendStatus - Raw status from backend
- * @returns {string} One of: "Ordered", "Confirmed", "Ready", "Served", "Completed", "Cancelled"
+ * @returns {string} One of: "Ordered", "Confirmed", "Preparing", "Ready", "Served", "Completed", "Cancelled"
  */
 export const getWorkflowStageLabel = (backendStatus) => {
   if (!backendStatus) return "Unknown";
@@ -68,6 +75,7 @@ export const getWorkflowStageLabel = (backendStatus) => {
     case "confirmed":
       return "Confirmed";
     case "preparing":
+      return "Preparing";
     case "ready":
       return "Ready";
     case "served":
@@ -107,6 +115,12 @@ export const getOrderStatusBadgeStyle = (status) => {
         dot: "bg-blue-500",
         label: "Confirmed",
       };
+    case "Preparing":
+      return {
+        badge: "bg-orange-50 dark:bg-orange-950/50 text-orange-800 dark:text-orange-200 border border-orange-200 dark:border-orange-800/80 font-medium",
+        dot: "bg-orange-500 animate-pulse",
+        label: "Preparing",
+      };
     case "Ready":
       return {
         badge: "bg-purple-50 dark:bg-purple-950/60 text-purple-800 dark:text-purple-200 border border-purple-200 dark:border-purple-800/80 font-medium",
@@ -141,7 +155,7 @@ export const getOrderStatusBadgeStyle = (status) => {
 };
 
 /**
- * Returns 1-based step index (1 to 5) for the visual workflow stepper.
+ * Returns 1-based step index (1 to 6) for the visual workflow stepper.
  */
 export const getWorkflowStepNumber = (backendStatus) => {
   const norm = String(backendStatus || "").trim().toLowerCase();
@@ -152,12 +166,13 @@ export const getWorkflowStepNumber = (backendStatus) => {
     case "confirmed":
       return 2;
     case "preparing":
-    case "ready":
       return 3;
-    case "served":
+    case "ready":
       return 4;
-    case "completed":
+    case "served":
       return 5;
+    case "completed":
+      return 6;
     default:
       return 0; // Cancelled or unknown
   }
@@ -184,6 +199,14 @@ export const getContextualOrderAction = (order) => {
       };
     case "Confirmed":
       return {
+        actionKey: "preparing",
+        label: "Start Preparing",
+        targetStatus: "Preparing",
+        type: "status_transition",
+        buttonStyle: "bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] text-[#0D1420] font-bold shadow-xs hover:opacity-95",
+      };
+    case "Preparing":
+      return {
         actionKey: "ready",
         label: "Mark Ready",
         targetStatus: "Ready",
@@ -201,8 +224,8 @@ export const getContextualOrderAction = (order) => {
     case "Served":
       if (!isPaid) {
         return {
-          actionKey: "collect_payment",
-          label: "Collect Payment",
+          actionKey: "create_payment",
+          label: "Create Payment",
           type: "open_payment",
           buttonStyle: "bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] text-[#0D1420] font-bold shadow-xs hover:opacity-95",
         };
@@ -235,12 +258,11 @@ export const STATUS_ACTION_LABELS = {
     { target: "Cancelled", label: "Cancel Order", isDanger: true },
   ],
   Confirmed: [
-    { target: "Ready", label: "Mark Ready" },
+    { target: "Preparing", label: "Start Preparing" },
     { target: "Cancelled", label: "Cancel Order", isDanger: true },
   ],
   Preparing: [
     { target: "Ready", label: "Mark Ready" },
-    { target: "Served", label: "Mark Served" },
     { target: "Cancelled", label: "Cancel Order", isDanger: true },
   ],
   Ready: [

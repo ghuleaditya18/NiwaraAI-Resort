@@ -4,10 +4,8 @@ import {
   AlertTriangle,
   CalendarDays,
   CalendarPlus,
-  Clock,
   Edit3,
   Layers,
-  List,
   Plus,
   Power,
   Search,
@@ -58,7 +56,6 @@ export default function ActivitiesSchedule() {
     ? searchParams.get("tab")
     : "sessions";
   const [tab, setTab] = useState(initialTab); // sessions | templates | instructors
-  const [viewMode, setViewMode] = useState("table"); // table | agenda
   const [sessions, setSessions] = useState([]);
   const [activitiesList, setActivitiesList] = useState([]);
   const [allActivitiesList, setAllActivitiesList] = useState([]);
@@ -292,16 +289,6 @@ export default function ActivitiesSchedule() {
       setSessError(actError(err));
     } finally {
       setSavingSess(false);
-    }
-  };
-
-  const handleQuickStatus = async (s, nextStatus) => {
-    try {
-      await activitiesApi.updateSession(s.id, { status: nextStatus });
-      showSuccess(`Session marked ${nextStatus}.`);
-      await loadData();
-    } catch (err) {
-      showError(actError(err));
     }
   };
 
@@ -629,14 +616,6 @@ export default function ActivitiesSchedule() {
     );
   };
 
-  // Group sessions by date for Agenda view
-  const groupedByDate = sessions.reduce((acc, s) => {
-    const key = String(s.session_date).slice(0, 10);
-    if (!acc[key]) acc[key] = [];
-    acc[key].push(s);
-    return acc;
-  }, {});
-
   const belowMinCount = sessions.filter((s) => s.below_minimum).length;
   const unassignedCount = sessions.filter(
     (s) => !s.assigned_staff_id && s.status === "Scheduled"
@@ -759,8 +738,7 @@ export default function ActivitiesSchedule() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Schedule & Sessions"
-        description="Manage group sessions, weekly recurring templates, activity instructors, and calculated seat availability."
+        title="Schedule"
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button
@@ -850,30 +828,6 @@ export default function ActivitiesSchedule() {
             </button>
           </div>
 
-          {tab === "sessions" && (
-            <div className="inline-flex rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#151D29] p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("table")}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                  viewMode === "table" ? "bg-white dark:bg-[#101722] shadow-2xs" : "text-stone-500"
-                }`}
-              >
-                <List size={13} />
-                <span>Table</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("agenda")}
-                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold cursor-pointer ${
-                  viewMode === "agenda" ? "bg-white dark:bg-[#101722] shadow-2xs" : "text-stone-500"
-                }`}
-              >
-                <CalendarDays size={13} />
-                <span>Agenda</span>
-              </button>
-            </div>
-          )}
         </div>
 
         {tab === "sessions" && (
@@ -994,184 +948,24 @@ export default function ActivitiesSchedule() {
 
       {/* SESSIONS CONTENT */}
       {tab === "sessions" ? (
-        viewMode === "table" ? (
-          <VillaDataTable
-            title="Scheduled Sessions"
-            columns={sessionColumns}
-            rows={sessions}
-            loading={loading}
-            emptyTitle="No sessions in this date range"
-            tableMinWidth="min-w-[880px]"
-            selectedIds={selectedSessionIds}
-            onSelectRow={(id) => toggleInSet(setSelectedSessionIds, id)}
-            onSelectAll={(ids) => toggleAllInSet(setSelectedSessionIds, ids)}
-            pagination={{
-              currentPage: page,
-              totalPages,
-              totalRecords,
-              pageSize,
-              onPageChange: setPage,
-            }}
-          />
-        ) : loading ? (
-          <div className={`${CARD_STYLES.base} py-12 text-center text-sm text-stone-500`}>
-            Loading scheduled sessions...
-          </div>
-        ) : Object.keys(groupedByDate).length === 0 ? (
-          <div className={`${CARD_STYLES.base} py-12 text-center`}>
-            <CalendarDays size={32} className="mx-auto text-stone-400 mb-2" />
-            <p className="text-sm font-semibold">No scheduled sessions in this date window</p>
-            <p className="text-xs text-stone-500 mt-1">
-              Add an individual session or generate sessions from a Weekly Template.
-            </p>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {Object.entries(groupedByDate).map(([dateKey, daySessions]) => (
-              <div key={dateKey} className="space-y-2.5">
-                <div className="flex items-center gap-2 px-1">
-                  <CalendarDays size={15} className="text-amber-500" />
-                  <h3 className="text-sm font-bold text-[#172033] dark:text-[#F8FAFC]">
-                    {actDate(dateKey)}
-                  </h3>
-                  <span className="text-xs text-stone-500">({daySessions.length} session(s))</span>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
-                  {daySessions.map((s) => (
-                    <div
-                      key={s.id}
-                      className={`${CARD_STYLES.base} !p-3 flex flex-col justify-between gap-2`}
-                    >
-                      <div className="space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="flex items-start gap-2 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={selectedSessionIds.has(s.id)}
-                              onChange={() => toggleInSet(setSelectedSessionIds, s.id)}
-                              aria-label={`Select session ${s.activity_name}`}
-                              className="mt-0.5 h-4 w-4 accent-amber-500 cursor-pointer shrink-0"
-                            />
-                            <div className="min-w-0">
-                              <h4 className="text-sm font-bold text-[#172033] dark:text-[#F8FAFC] truncate">
-                                {s.activity_name}
-                              </h4>
-                              <p className="text-xs text-stone-500 flex items-center gap-1 mt-0.5 tabular-nums">
-                                <Clock size={12} className="text-amber-500 shrink-0" />
-                                {actTime(s.start_time)} – {actTime(s.end_time)}
-                              </p>
-                            </div>
-                          </div>
-                          <div className="flex flex-col items-end gap-1 shrink-0">
-                            <StatusBadge status={s.status} size="sm" />
-                            {s.is_full && s.status !== "Cancelled" && (
-                              <StatusBadge status="Full" size="sm" />
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-1">
-                          <span>
-                            Instructor:{" "}
-                            <strong className={s.assigned_staff_name ? "" : "text-amber-600"}>
-                              {s.assigned_staff_name || "Unassigned"}
-                            </strong>
-                          </span>
-                          <span className="font-semibold tabular-nums">
-                            {s.seats_booked} / {s.capacity} booked ({s.seats_remaining} left)
-                          </span>
-                        </div>
-
-                        {s.below_minimum && (
-                          <div className="rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300 flex items-center gap-1.5">
-                            <AlertTriangle size={13} className="shrink-0" />
-                            <span>
-                              Advisory: below minimum ({s.seats_booked}/{s.min_participants}). Coordinator decides whether to proceed or cancel.
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="border-t border-[#E5E9F0] dark:border-[#1E293B] pt-2.5 flex flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => navigate(`/activities/roster?sessionId=${s.id}`)}
-                            className="rounded-lg px-2 py-1 text-[11px] font-semibold bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 hover:brightness-95 cursor-pointer"
-                          >
-                            Roster
-                          </button>
-                          {s.status === "Scheduled" && !s.is_full && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                navigate(
-                                  `/activities/bookings?new=1&activityId=${s.activity_id}&sessionId=${s.id}`
-                                )
-                              }
-                              className="rounded-lg px-2 py-1 text-[11px] font-semibold bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 hover:brightness-95 cursor-pointer"
-                            >
-                              Book Seats
-                            </button>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => openEditSession(s)}
-                            title="Edit Session"
-                            className="rounded-lg p-1 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
-                          >
-                            <Edit3 size={14} />
-                          </button>
-                          {s.status === "Scheduled" && (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handleQuickStatus(s, "In Progress")}
-                                className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
-                              >
-                                Start
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setCancelTarget(s);
-                                  setCancelReason("");
-                                }}
-                                title="Cancel Session"
-                                className="rounded-lg p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                              >
-                                <XCircle size={14} />
-                              </button>
-                            </>
-                          )}
-                          {s.status === "In Progress" && (
-                            <button
-                              type="button"
-                              onClick={() => handleQuickStatus(s, "Completed")}
-                              className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
-                            >
-                              Complete
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => setDeleteSessionTarget(s)}
-                            title="Delete Session"
-                            className="rounded-lg p-1 text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        )
+        <VillaDataTable
+          title="Scheduled Sessions"
+          columns={sessionColumns}
+          rows={sessions}
+          loading={loading}
+          emptyTitle="No sessions in this date range"
+          tableMinWidth="min-w-[880px]"
+          selectedIds={selectedSessionIds}
+          onSelectRow={(id) => toggleInSet(setSelectedSessionIds, id)}
+          onSelectAll={(ids) => toggleAllInSet(setSelectedSessionIds, ids)}
+          pagination={{
+            currentPage: page,
+            totalPages,
+            totalRecords,
+            pageSize,
+            onPageChange: setPage,
+          }}
+        />
       ) : tab === "templates" ? (
         /* WEEKLY TEMPLATES TAB */
         (() => {
@@ -1283,15 +1077,13 @@ export default function ActivitiesSchedule() {
           const staffColumns = [
             {
               key: "full_name",
-              label: "Instructor / Staff",
+              label: "Instructor",
               render: (u) => (
                 <div>
                   <div className="font-semibold text-[#172033] dark:text-[#F8FAFC]">
                     {u.full_name}
                   </div>
-                  <div className="text-xs text-stone-500 font-mono">
-                    {u.employee_code || (u.role === "manager" ? "MANAGER" : "—")}
-                  </div>
+
                 </div>
               ),
             },
@@ -1854,7 +1646,7 @@ export default function ActivitiesSchedule() {
                 required
                 value={staffForm.email}
                 onChange={(e) => { setStaffForm({ ...staffForm, email: e.target.value }); setStaffFieldErrors((p) => ({ ...p, email: "" })); }}
-                placeholder="instructor@newaraai.dev"
+                placeholder="instructor@niwaraai.dev"
                 aria-invalid={Boolean(staffFieldErrors.email)}
                 className={`${INPUT_STYLES.base} ${staffFieldErrors.email ? "border-red-500" : ""}`}
               />

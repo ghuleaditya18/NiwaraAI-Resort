@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
-  BarChart3,
   CheckCircle2,
   CreditCard,
   Download,
@@ -10,7 +9,6 @@ import {
   FileText,
   IndianRupee,
   MessageCircle,
-  Percent,
   Plus,
   Power,
   Printer,
@@ -72,6 +70,14 @@ function toIsoDate(offsetDays = 0) {
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+function toDateTimeLocal(value) {
+  if (!value) return "";
+  const date = value instanceof Date ? new Date(value) : new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (part) => String(part).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 function paginate(items, page) {
@@ -140,8 +146,17 @@ const REQUEST_STATUSES = [
   "Cancelled",
 ];
 
+const VILLA_REPORT_TYPES = [
+  { key: "unit_performance", label: "Unit Performance" },
+  { key: "top_guests", label: "Top Guests" },
+  { key: "stays", label: "Stays" },
+  { key: "services", label: "Guest Services" },
+];
+
 export default function VillaOperations({ view = "services" }) {
   const [searchParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const { showSuccess, showError, showInfo, confirm } = useNotification();
 
   const initialSearch = searchParams.get("search") || "";
@@ -150,11 +165,19 @@ export default function VillaOperations({ view = "services" }) {
   const [services, setServices] = useState([]);
   const [requests, setRequests] = useState([]);
   const [bookings, setBookings] = useState([]);
+  const [now, setNow] = useState(null);
   const [staff, setStaff] = useState([]);
   const [invoices, setInvoices] = useState([]);
   const [reportData, setReportData] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const updateNow = () => setNow(Date.now());
+    updateNow();
+    const timer = window.setInterval(updateNow, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const [error, setError] = useState("");
 
   // Guest Services state
@@ -165,7 +188,6 @@ export default function VillaOperations({ view = "services" }) {
     price: "",
     is_active: true,
   });
-  const [serviceFormError, setServiceFormError] = useState("");
   const [serviceFieldErrors, setServiceFieldErrors] = useState({});
   const [settingsFieldErrors, setSettingsFieldErrors] = useState({});
   const [savingService, setSavingService] = useState(false);
@@ -173,6 +195,7 @@ export default function VillaOperations({ view = "services" }) {
   const [deleteServiceLoading, setDeleteServiceLoading] = useState(false);
   const [deleteServiceError, setDeleteServiceError] = useState("");
   const [serviceSearch, setServiceSearch] = useState("");
+  const [servicePage, setServicePage] = useState(1);
 
   const [requestForm, setRequestForm] = useState({
     booking_id: initialBookingId,
@@ -205,6 +228,7 @@ export default function VillaOperations({ view = "services" }) {
   const [invoiceStatusFilter, setInvoiceStatusFilter] = useState("");
   const [invoicePage, setInvoicePage] = useState(1);
   const [invoiceModal, setInvoiceModal] = useState(null);
+  const [invoiceReturnContext, setInvoiceReturnContext] = useState(null);
   const [refundForm, setRefundForm] = useState({
     payment_id: "",
     refund_amount: "",
@@ -221,7 +245,32 @@ export default function VillaOperations({ view = "services" }) {
     end_date: toIsoDate(30),
   });
   const [reportPage, setReportPage] = useState(1);
-  const [settingsError, setSettingsError] = useState("");
+  const [reportType, setReportType] = useState("unit_performance");
+  const [exportingCsv, setExportingCsv] = useState(false);
+
+  const handleExportReportCsv = async () => {
+    setExportingCsv(true);
+    try {
+      const blob = await villasApi.exportReportCsv({
+        report_type: reportType,
+        start_date: reportRange.start_date || undefined,
+        end_date: reportRange.end_date || undefined,
+      });
+      const url = URL.createObjectURL(new Blob([blob], { type: "text/csv;charset=utf-8;" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `villas-${reportType}-report.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showSuccess("Villas report exported to CSV.");
+    } catch (err) {
+      showError(villaError(err));
+    } finally {
+      setExportingCsv(false);
+    }
+  };
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -230,7 +279,7 @@ export default function VillaOperations({ view = "services" }) {
         const res = await villasApi.invoices();
         setInvoices(res.data || []);
       } else if (view === "reports") {
-        const [repRes, bkRes] = await Promise.all([
+        const [repRes, bkRes, svcRes] = await Promise.all([
           villasApi.reports({
             start_date: reportRange.start_date || undefined,
             end_date: reportRange.end_date || undefined,
@@ -239,9 +288,11 @@ export default function VillaOperations({ view = "services" }) {
             start_date: reportRange.start_date || undefined,
             end_date: reportRange.end_date || undefined,
           }),
+          villasApi.allServiceRequests(),
         ]);
         setReportData(repRes.data);
         setBookings(bkRes.data || []);
+        setRequests(svcRes.data || []);
       } else if (view === "settings") {
         const prof = await getBusinessProfile();
         setProfile(prof);
@@ -298,6 +349,7 @@ export default function VillaOperations({ view = "services" }) {
   useEffect(() => {
     setSelectedServiceIds(new Set());
     setBulkDeleteFailures([]);
+    setServicePage(1);
   }, [serviceSearch]);
 
   useEffect(() => {
@@ -313,20 +365,17 @@ export default function VillaOperations({ view = "services" }) {
       await load();
     } catch (err) {
       const msg = villaError(err);
-      setError(msg);
       showError(msg);
     }
   };
 
   // --- Guest Services Handlers ---
   const openCreateService = () => {
-    setServiceFormError("");
     setServiceForm({ name: "", description: "", price: "", is_active: true });
     setServiceModal({ mode: "create", item: null });
   };
 
   const openEditService = (svc) => {
-    setServiceFormError("");
     setServiceForm({
       name: svc.name || "",
       description: svc.description || "",
@@ -338,7 +387,6 @@ export default function VillaOperations({ view = "services" }) {
 
   const handleSaveService = async (e) => {
     e.preventDefault();
-    setServiceFormError("");
     const errors = {};
     if (!serviceForm.name.trim() || serviceForm.name.trim().length < 2) {
       errors.name = "Service name must contain at least 2 characters.";
@@ -368,7 +416,7 @@ export default function VillaOperations({ view = "services" }) {
       setServiceModal(null);
       await load();
     } catch (err) {
-      setServiceFormError(villaError(err));
+      showError(villaError(err), "Could Not Save Service");
     } finally {
       setSavingService(false);
     }
@@ -519,9 +567,9 @@ export default function VillaOperations({ view = "services" }) {
       setError("");
       showSuccess("Payment recorded.");
       await load();
+      await openInvoiceDetails(invoice);
     } catch (err) {
       const msg = villaError(err);
-      setPaymentForms((prev) => setPaymentFormError(prev, invoice.id, msg));
       showError(msg);
     } finally {
       setPayingInvoiceId(null);
@@ -681,6 +729,12 @@ export default function VillaOperations({ view = "services" }) {
         loading: false,
         error: "",
       });
+      if (!preselectPayment && Number(detailed.early_checkout_refund_due || 0) > 0) {
+        setRefundForm((previous) => ({
+          ...previous,
+          refund_amount: String(detailed.early_checkout_refund_due),
+        }));
+      }
       villasApi
         .downloadInvoicePdf(detailed.id)
         .then((blob) => {
@@ -704,6 +758,36 @@ export default function VillaOperations({ view = "services" }) {
       });
     }
   };
+
+  const handleCloseInvoiceDetails = () => {
+    setInvoiceModal(null);
+    const returnToBookingId = invoiceReturnContext?.returnToBookingId;
+    const resumeCheckout = invoiceReturnContext?.resumeCheckout;
+    setInvoiceReturnContext(null);
+    if (returnToBookingId) {
+      navigate("/villas/bookings", {
+        state: {
+          reopenCheckoutBookingId: resumeCheckout ? returnToBookingId : null,
+        },
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (view !== "invoices" || !location.state?.openInvoiceId || !invoices.length) {
+      return;
+    }
+    const invoice = invoices.find(
+      (item) => Number(item.id) === Number(location.state.openInvoiceId),
+    );
+    if (!invoice) return;
+    setInvoiceReturnContext({
+      returnToBookingId: location.state.returnToBookingId,
+      resumeCheckout: location.state.resumeCheckout,
+    });
+    openInvoiceDetails(invoice);
+    navigate(`${location.pathname}${location.search}`, { replace: true, state: null });
+  }, [view, invoices, location.state, location.pathname, location.search, navigate]);
 
   const handleRefundSubmit = async (e) => {
     e.preventDefault();
@@ -770,7 +854,6 @@ export default function VillaOperations({ view = "services" }) {
       await openInvoiceDetails(inv);
     } catch (err) {
       const msg = villaError(err);
-      setRefundForm((prev) => ({ ...prev, error: msg }));
       showError(msg);
     } finally {
       setRefunding(false);
@@ -779,9 +862,42 @@ export default function VillaOperations({ view = "services" }) {
 
   // --- Computed Lists ---
   const checkedInStays = useMemo(
-    () => bookings.filter((b) => b.status === "Checked In"),
-    [bookings],
+    () => bookings.filter((b) =>
+        b.status === "Checked In" &&
+        (!b.scheduled_check_in_at || (now !== null && new Date(b.scheduled_check_in_at).getTime() <= now)) &&
+        (!b.scheduled_check_out_at || (now !== null && new Date(b.scheduled_check_out_at).getTime() > now)),
+      ),
+    [bookings, now],
   );
+
+  useEffect(() => {
+    if (!checkedInStays.length) {
+      if (requestForm.booking_id) {
+        setRequestForm((prev) => ({ ...prev, booking_id: "", scheduled_for: "" }));
+      }
+      return;
+    }
+    if (!checkedInStays.some((booking) => String(booking.id) === String(requestForm.booking_id))) {
+      setRequestForm((prev) => ({
+        ...prev,
+        booking_id: String(checkedInStays[0].id),
+        scheduled_for: "",
+      }));
+    }
+  }, [checkedInStays, requestForm.booking_id]);
+
+  const selectedServiceStay = checkedInStays.find(
+    (booking) => String(booking.id) === String(requestForm.booking_id),
+  );
+  const nextAvailableServiceTime = new Date();
+  nextAvailableServiceTime.setMinutes(nextAvailableServiceTime.getMinutes() + 1, 0, 0);
+  const serviceWindowStart = Math.max(
+    nextAvailableServiceTime.getTime(),
+    new Date(selectedServiceStay?.scheduled_check_in_at || nextAvailableServiceTime).getTime(),
+  );
+  const serviceWindowEnd = selectedServiceStay?.scheduled_check_out_at
+    ? new Date(selectedServiceStay.scheduled_check_out_at).getTime() - 60_000
+    : null;
 
   const activeCatalogueServices = useMemo(
     () => services.filter((s) => s.is_active),
@@ -797,6 +913,11 @@ export default function VillaOperations({ view = "services" }) {
         (s.description || "").toLowerCase().includes(q),
     );
   }, [services, serviceSearch]);
+
+  const pagedCatalogue = useMemo(
+    () => paginate(filteredCatalogue, servicePage),
+    [filteredCatalogue, servicePage],
+  );
 
   const filteredRequests = useMemo(() => {
     const q = reqSearch.trim().toLowerCase();
@@ -865,6 +986,26 @@ export default function VillaOperations({ view = "services" }) {
     () => paginate(bookings, reportPage),
     [bookings, reportPage],
   );
+  const pagedReportUnits = useMemo(
+    () => paginate(reportData?.unit_performance || [], reportPage),
+    [reportData?.unit_performance, reportPage],
+  );
+  const pagedReportGuests = useMemo(
+    () => paginate(reportData?.guest_summary?.top_guests || [], reportPage),
+    [reportData?.guest_summary?.top_guests, reportPage],
+  );
+  const reportBookingIds = useMemo(
+    () => new Set(bookings.map((booking) => Number(booking.id))),
+    [bookings],
+  );
+  const reportServiceRows = useMemo(
+    () => requests.filter((request) => reportBookingIds.has(Number(request.booking_id))),
+    [requests, reportBookingIds],
+  );
+  const pagedReportServices = useMemo(
+    () => paginate(reportServiceRows, reportPage),
+    [reportServiceRows, reportPage],
+  );
 
   const pageMeta = {
     services: {
@@ -929,6 +1070,7 @@ export default function VillaOperations({ view = "services" }) {
       key: "actions",
       label: "Actions",
       align: "right",
+      width: "w-[245px]",
       cellClassName: "whitespace-nowrap",
       render: (s) => (
         <div className="inline-flex items-center justify-end gap-1">
@@ -1072,7 +1214,7 @@ export default function VillaOperations({ view = "services" }) {
                   `Service request marked "${e.target.value}".`,
                 )
               }
-              className={`${INPUT_STYLES.select} w-[135px] py-1 text-xs disabled:opacity-50`}
+              className={`${INPUT_STYLES.select} !w-[165px] !min-w-[165px] shrink-0 py-1 text-xs disabled:opacity-50`}
             >
               {REQUEST_STATUSES.map((st) => (
                 <option key={st} value={st}>
@@ -1267,7 +1409,7 @@ export default function VillaOperations({ view = "services" }) {
         title={pageMeta.title}
         description={pageMeta.description}
         actions={
-          view === "services" && (
+          view === "services" ? (
             <button
               type="button"
               onClick={openCreateService}
@@ -1276,7 +1418,19 @@ export default function VillaOperations({ view = "services" }) {
               <Plus size={16} />
               <span>Add Service</span>
             </button>
-          )
+          ) : view === "reports" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleExportReportCsv}
+                disabled={exportingCsv}
+                className={BUTTON_VARIANTS.primary}
+              >
+                <Download size={15} />
+                <span>{exportingCsv ? "Exporting..." : "Export CSV"}</span>
+              </button>
+            </div>
+          ) : null
         }
       />
 
@@ -1287,6 +1441,29 @@ export default function VillaOperations({ view = "services" }) {
           message={error}
           onDismiss={() => setError("")}
         />
+      )}
+
+      {view === "reports" && (
+        <div className={`${CARD_STYLES.base} w-fit max-w-full !p-2 flex flex-wrap gap-1.5`}>
+          {VILLA_REPORT_TYPES.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => {
+                setReportType(item.key);
+                setReportPage(1);
+              }}
+              aria-pressed={reportType === item.key}
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                reportType === item.key
+                  ? "bg-[#30251C] text-[#FFB02E] border border-[#F59E0B]/40"
+                  : "border border-[#E5E9F0] dark:border-[#1E293B] text-stone-600 dark:text-[#8A9AB2]"
+              }`}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
       )}
 
       {/* ===================== VIEW: GUEST SERVICES ===================== */}
@@ -1424,6 +1601,7 @@ export default function VillaOperations({ view = "services" }) {
                         setRequestForm({
                           ...requestForm,
                           booking_id: e.target.value,
+                          scheduled_for: "",
                         })
                       }
                       className={INPUT_STYLES.select}
@@ -1513,6 +1691,8 @@ export default function VillaOperations({ view = "services" }) {
                       <input
                         type="datetime-local"
                         value={requestForm.scheduled_for}
+                        min={toDateTimeLocal(serviceWindowStart)}
+                        max={serviceWindowEnd ? toDateTimeLocal(serviceWindowEnd) : undefined}
                         onChange={(e) =>
                           setRequestForm({
                             ...requestForm,
@@ -1521,6 +1701,9 @@ export default function VillaOperations({ view = "services" }) {
                         }
                         className={INPUT_STYLES.base}
                       />
+                      <span className="mt-1 block text-[11px] font-normal text-stone-500 dark:text-stone-400">
+                        Schedule between now and this guest&apos;s checkout. Services cannot be booked before check-in or in the past.
+                      </span>
                     </div>
                   </div>
 
@@ -1591,19 +1774,29 @@ export default function VillaOperations({ view = "services" }) {
                     <input
                       type="text"
                       value={serviceSearch}
-                      onChange={(e) => setServiceSearch(e.target.value)}
+                      onChange={(e) => {
+                        setServiceSearch(e.target.value);
+                        setServicePage(1);
+                      }}
                       placeholder="Filter services..."
                       className={`${INPUT_STYLES.base} pl-8 py-1.5 text-xs`}
                     />
                   </div>
                 }
                 columns={serviceCatalogueColumns}
-                rows={filteredCatalogue}
+                rows={pagedCatalogue.items}
                 loading={loading}
                 loadingMessage="Loading service catalogue..."
                 emptyTitle="No services configured"
                 emptyDescription='Click "Add Service" above to add an offering.'
                 tableMinWidth="min-w-[680px]"
+                pagination={{
+                  currentPage: pagedCatalogue.currentPage,
+                  totalPages: pagedCatalogue.totalPages,
+                  totalRecords: pagedCatalogue.totalRecords,
+                  pageSize: PAGE_SIZE,
+                  onPageChange: setServicePage,
+                }}
                 selectedIds={selectedServiceIds}
                 onSelectRow={(id) => toggleSelection(setSelectedServiceIds, id)}
                 onSelectAll={(ids) =>
@@ -1683,7 +1876,7 @@ export default function VillaOperations({ view = "services" }) {
             rows={pagedRequests.items}
             loading={loading}
             emptyTitle="No guest service requests match your filters"
-            tableMinWidth="min-w-[1040px]"
+            tableMinWidth="min-w-[1420px]"
             pagination={{
               currentPage: pagedRequests.currentPage,
               totalPages: pagedRequests.totalPages,
@@ -1836,6 +2029,15 @@ export default function VillaOperations({ view = "services" }) {
                           Installment 1 paid: {villaMoney(plan.paidAmount)} ·
                           Final installment (2/2)
                         </span>
+                      )}
+                      {Number(i.gross_paid_amount || 0) - Number(i.refunded_amount || 0) > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openInvoiceDetails(i)}
+                          className="rounded-md border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-300 cursor-pointer"
+                        >
+                          Payment &amp; Refund History
+                        </button>
                       )}
                     </div>
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -2040,24 +2242,26 @@ export default function VillaOperations({ view = "services" }) {
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setReportPage(1);
                   setReportRange({
                     start_date: toIsoDate(-30),
                     end_date: toIsoDate(30),
-                  })
-                }
+                  });
+                }}
                 className={BUTTON_VARIANTS.secondary}
               >
                 60-Day Window
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  setReportPage(1);
                   setReportRange({
                     start_date: toIsoDate(-7),
                     end_date: toIsoDate(7),
-                  })
-                }
+                  });
+                }}
                 className={BUTTON_VARIANTS.secondary}
               >
                 This &amp; Next Week
@@ -2065,89 +2269,15 @@ export default function VillaOperations({ view = "services" }) {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 w-fit max-w-full">
-            <StatCard
-              compact
-              title="Occupancy Rate"
-              value={
-                loading ? "—" : `${reportData?.summary?.occupancy_rate ?? 0}%`
-              }
-              description={`${reportData?.summary?.nights_sold ?? 0} of ${reportData?.summary?.available_unit_nights ?? 0} unit-nights`}
-              icon={Percent}
-              color="sky"
-            />
-            <StatCard
-              compact
-              title="Avg Daily Rate (ADR)"
-              value={loading ? "—" : villaMoney(reportData?.summary?.adr)}
-              description={`Accommodation: ${villaMoney(reportData?.summary?.accommodation_revenue)}`}
-              icon={BarChart3}
-              color="amber"
-            />
-            <StatCard
-              compact
-              title="Net Revenue Collected"
-              value={
-                loading
-                  ? "—"
-                  : villaMoney(reportData?.summary?.net_revenue_received)
-              }
-              description={`Service rev: ${villaMoney(reportData?.summary?.service_revenue)}`}
-              icon={IndianRupee}
-              color="emerald"
-            />
-            <StatCard
-              compact
-              title="Outstanding Balance"
-              value={
-                loading
-                  ? "—"
-                  : villaMoney(reportData?.summary?.outstanding_balance)
-              }
-              description={`Cancel / No-Show: ${reportData?.summary?.cancellation_no_show_rate ?? 0}%`}
-              icon={Wallet}
-              color={
-                Number(reportData?.summary?.outstanding_balance || 0) > 0
-                  ? "rose"
-                  : "emerald"
-              }
-            />
-          </div>
-
-          {reportData?.status_breakdown && (
-            <div className={CARD_STYLES.base}>
-              <h3 className="text-xs font-bold uppercase tracking-wider text-stone-500 mb-3">
-                Stay Status Distribution ({reportData.summary?.total_stays ?? 0}{" "}
-                total stays)
-              </h3>
-              <div className="flex flex-wrap gap-2.5">
-                {Object.entries(reportData.status_breakdown).map(
-                  ([statusKey, count]) => (
-                    <div
-                      key={statusKey}
-                      className="inline-flex items-center gap-2 rounded-xl border border-stone-200 dark:border-stone-800 px-3 py-1.5 text-xs"
-                    >
-                      <StatusBadge
-                        status={statusKey}
-                        label={statusKey}
-                        size="sm"
-                      />
-                      <span className="font-bold tabular-nums text-stone-900 dark:text-stone-100">
-                        {count}
-                      </span>
-                    </div>
-                  ),
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* Unit Performance + Top Guests (Aligned VillaDataTables) */}
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+          {(["unit_performance", "top_guests"].includes(reportType)) && (
+          <div className="grid grid-cols-1 gap-4 items-start">
+            {reportType === "unit_performance" && (
             <VillaDataTable
               title="Unit Performance"
-              tableMinWidth="min-w-[520px]"
-              rows={reportData?.unit_performance || []}
+              compact
+              containerClassName="w-fit max-w-full"
+              tableMinWidth="min-w-max"
+              rows={pagedReportUnits.items}
               rowKey={(u) => u.unit_id}
               loading={loading}
               emptyTitle="No unit performance records"
@@ -2186,19 +2316,30 @@ export default function VillaOperations({ view = "services" }) {
                   render: (u) => villaMoney(u.accommodation_revenue),
                 },
               ]}
+              pagination={{
+                currentPage: pagedReportUnits.currentPage,
+                totalPages: pagedReportUnits.totalPages,
+                totalRecords: pagedReportUnits.totalRecords,
+                pageSize: PAGE_SIZE,
+                onPageChange: setReportPage,
+              }}
             />
+            )}
 
+            {reportType === "top_guests" && (
             <VillaDataTable
               title="Top Guests & Loyalty"
+              compact
               headerActions={
                 <span className="inline-flex items-center gap-1 text-xs text-[#64748B] dark:text-[#8A9AB2]">
                   <Users size={13} />
                   {reportData?.guest_summary?.repeat_guests ?? 0} repeat guests
                 </span>
               }
-              tableMinWidth="min-w-[440px]"
-              rows={reportData?.guest_summary?.top_guests || []}
-              rowKey={(g) => g.guest_id}
+              containerClassName="w-fit max-w-full"
+              tableMinWidth="min-w-max"
+              rows={pagedReportGuests.items}
+              rowKey={(g) => g.id}
               loading={loading}
               emptyTitle="No guest stay activity recorded yet"
               columns={[
@@ -2223,20 +2364,32 @@ export default function VillaOperations({ view = "services" }) {
                   cellClassName: "tabular-nums",
                 },
                 {
-                  key: "total_booked",
+                  key: "total_spending",
                   label: "Room Spend",
                   align: "right",
                   cellClassName: "whitespace-nowrap font-semibold tabular-nums",
-                  render: (g) => villaMoney(g.total_booked),
+                  render: (g) => villaMoney(g.total_spending),
                 },
               ]}
+              pagination={{
+                currentPage: pagedReportGuests.currentPage,
+                totalPages: pagedReportGuests.totalPages,
+                totalRecords: pagedReportGuests.totalRecords,
+                pageSize: PAGE_SIZE,
+                onPageChange: setReportPage,
+              }}
             />
+            )}
           </div>
+          )}
 
           {/* Filtered Bookings Breakdown (Read-Only) */}
+          {reportType === "stays" && (
           <VillaDataTable
             title="Stays Within Selected Period"
-            tableMinWidth="min-w-[820px]"
+            compact
+            containerClassName="w-fit max-w-full"
+            tableMinWidth="min-w-max"
             rows={pagedReportBookings.items}
             loading={loading}
             emptyTitle="No stays overlap this date range"
@@ -2287,6 +2440,77 @@ export default function VillaOperations({ view = "services" }) {
               onPageChange: setReportPage,
             }}
           />
+          )}
+
+          {reportType === "services" && (
+            <VillaDataTable
+              title="Guest Services Within Selected Period"
+              compact
+              containerClassName="w-fit max-w-full"
+              tableMinWidth="min-w-max"
+              rows={pagedReportServices.items}
+              rowKey={(request) => request.id}
+              loading={loading}
+              emptyTitle="No guest services found for stays in this period"
+              columns={[
+                {
+                  key: "booking_number",
+                  label: "Booking #",
+                  cellClassName: "font-mono font-bold whitespace-nowrap",
+                },
+                {
+                  key: "service_name",
+                  label: "Service",
+                  cellClassName: "font-semibold",
+                },
+                {
+                  key: "guest_name",
+                  label: "Guest & Unit",
+                  render: (request) => (
+                    <div>
+                      <div className="font-medium">{request.guest_name || "—"}</div>
+                      <div className="text-[11px] text-[#64748B] dark:text-[#8A9AB2]">
+                        {request.unit_name || "—"}
+                      </div>
+                    </div>
+                  ),
+                },
+                {
+                  key: "staff_name",
+                  label: "Assigned Staff",
+                  render: (request) => request.staff_name || "—",
+                },
+                {
+                  key: "quantity",
+                  label: "Qty",
+                  align: "right",
+                  cellClassName: "tabular-nums",
+                },
+                {
+                  key: "line_total",
+                  label: "Charge",
+                  align: "right",
+                  cellClassName: "whitespace-nowrap font-semibold tabular-nums",
+                  render: (request) => villaMoney(request.line_total),
+                },
+                {
+                  key: "status",
+                  label: "Status",
+                  align: "center",
+                  render: (request) => (
+                    <StatusBadge status={request.status} label={request.status} size="sm" />
+                  ),
+                },
+              ]}
+              pagination={{
+                currentPage: pagedReportServices.currentPage,
+                totalPages: pagedReportServices.totalPages,
+                totalRecords: pagedReportServices.totalRecords,
+                pageSize: PAGE_SIZE,
+                onPageChange: setReportPage,
+              }}
+            />
+          )}
         </>
       )}
 
@@ -2296,18 +2520,10 @@ export default function VillaOperations({ view = "services" }) {
           <h2 className="text-base font-bold text-stone-900 dark:text-stone-100">
             Villas &amp; Units Property Details
           </h2>
-          {settingsError && (
-            <AlertBanner
-              variant="error"
-              message={settingsError}
-              onDismiss={() => setSettingsError("")}
-            />
-          )}
           <form
             className="grid gap-4 sm:grid-cols-2"
             onSubmit={(e) => {
               e.preventDefault();
-              setSettingsError("");
               const errors = {};
               const trimmedName = String(profile.business_name || "").trim();
               if (trimmedName.length < 2) {
@@ -2452,13 +2668,6 @@ export default function VillaOperations({ view = "services" }) {
           onSubmit={handleSaveService}
           className="space-y-4"
         >
-          {serviceFormError && (
-            <AlertBanner
-              variant="error"
-              message={serviceFormError}
-              onDismiss={() => setServiceFormError("")}
-            />
-          )}
           <div>
             <label className="block text-xs font-semibold mb-1">
               Service Name *
@@ -2612,7 +2821,7 @@ export default function VillaOperations({ view = "services" }) {
       {/* Invoice Details, Line Items, Payment & Share Modal */}
       <Modal
         isOpen={Boolean(invoiceModal)}
-        onClose={() => !refunding && setInvoiceModal(null)}
+        onClose={() => !refunding && handleCloseInvoiceDetails()}
         title={
           invoiceModal
             ? `Invoice ${invoiceModal.invoice.invoice_number}`
@@ -2642,6 +2851,11 @@ export default function VillaOperations({ view = "services" }) {
               inv.payment_status !== "Void" &&
               !["Cancelled", "No Show"].includes(inv.booking_status) &&
               modalBalance > 0;
+            const modalPayments =
+              invoiceModal.history?.payments || inv.payments || [];
+            const canModalRefund = modalPayments.some(
+              (payment) => Number(payment.refundable_amount) > 0,
+            );
             return (
               <div className="flex flex-wrap items-center justify-between gap-2.5 w-full">
                 <div className="flex flex-wrap items-center gap-2">
@@ -2692,11 +2906,26 @@ export default function VillaOperations({ view = "services" }) {
                   </button>
                 </div>
                 <div className="flex items-center gap-2">
+                  {canModalRefund && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        document
+                          .getElementById("villa-refund-form")
+                          ?.scrollIntoView({ behavior: "smooth", block: "center" })
+                      }
+                      className={BUTTON_VARIANTS.danger}
+                    >
+                      <RotateCcw size={14} />
+                      <span>Refund Payment</span>
+                    </button>
+                  )}
                   {canModalPay && (
                     <button
                       type="button"
                       onClick={() => {
                         setInvoiceModal(null);
+                        setInvoiceReturnContext(null);
                         togglePayRow(inv, true);
                       }}
                       className={BUTTON_VARIANTS.primary}
@@ -2708,7 +2937,7 @@ export default function VillaOperations({ view = "services" }) {
                   <button
                     type="button"
                     className={BUTTON_VARIANTS.secondary}
-                    onClick={() => setInvoiceModal(null)}
+                    onClick={handleCloseInvoiceDetails}
                   >
                     Close
                   </button>
@@ -2821,15 +3050,6 @@ export default function VillaOperations({ view = "services" }) {
                 Payment History
               </h4>
               {(() => {
-                const isCancelledOrNoShowAdvance =
-                  ["Cancelled", "No Show"].includes(
-                    invoiceModal.invoice.booking_status,
-                  ) &&
-                  Number(
-                    invoiceModal.history?.paid_amount ??
-                      invoiceModal.invoice.paid_amount ??
-                      0,
-                  ) > 0;
                 const paymentHistoryCols = [
                   {
                     key: "created_at",
@@ -2877,37 +3097,36 @@ export default function VillaOperations({ view = "services" }) {
                     ),
                   },
                 ];
-                if (isCancelledOrNoShowAdvance) {
-                  paymentHistoryCols.push({
+                paymentHistoryCols.push({
                     key: "action",
-                    label: "Action",
+                    label: "Refund",
                     align: "right",
                     cellClassName: "whitespace-nowrap",
                     render: (p) =>
                       Number(p.refundable_amount) > 0 ? (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const suggested = Number(invoiceModal.invoice.early_checkout_refund_due || 0);
                             setRefundForm((prev) => ({
                               ...prev,
                               payment_id: String(p.id),
-                              refund_amount: String(p.refundable_amount),
+                              refund_amount: String(suggested > 0 ? Math.min(suggested, Number(p.refundable_amount)) : Number(p.refundable_amount)),
                               refund_method: p.method,
                               error: "",
-                            }))
-                          }
+                            }));
+                          }}
                           className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-2 py-0.5 text-xs font-medium text-amber-900 dark:text-amber-300 cursor-pointer"
                         >
-                          <RotateCcw size={11} /> Select to Refund
+                          <RotateCcw size={11} /> Refund
                         </button>
                       ) : (
                         "—"
                       ),
                   });
-                }
                 return (
                   <VillaDataTable
-                    tableMinWidth="min-w-[600px]"
+                    tableMinWidth="min-w-[700px]"
                     rows={
                       invoiceModal.history?.payments ||
                       invoiceModal.invoice.payments ||
@@ -2990,15 +3209,13 @@ export default function VillaOperations({ view = "services" }) {
               </div>
             )}
 
-            {["Cancelled", "No Show"].includes(
-              invoiceModal.invoice.booking_status,
-            ) &&
-              Number(
-                invoiceModal.history?.paid_amount ??
-                  invoiceModal.invoice.paid_amount ??
-                  0,
-              ) > 0 && (
+            {(
+              invoiceModal.history?.payments ||
+              invoiceModal.invoice.payments ||
+              []
+            ).some((payment) => Number(payment.refundable_amount) > 0) && (
                 <form
+                  id="villa-refund-form"
                   onSubmit={handleRefundSubmit}
                   className="rounded-xl border border-amber-200 dark:border-amber-900/50 bg-amber-50/60 dark:bg-stone-900 p-3.5 space-y-3"
                 >
@@ -3029,6 +3246,27 @@ export default function VillaOperations({ view = "services" }) {
                       )
                     </button>
                   </div>
+                  {Number(invoiceModal.invoice.early_checkout_refund_due || 0) > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/80 dark:bg-stone-950/40 px-3 py-2 text-xs">
+                      <span>
+                        Early checkout refund available: <b>{villaMoney(invoiceModal.invoice.early_checkout_refund_due)}</b>
+                      </span>
+                      <button
+                        type="button"
+                        className="font-semibold text-amber-800 dark:text-amber-300 underline cursor-pointer"
+                        onClick={() =>
+                          setRefundForm((prev) => ({
+                            ...prev,
+                            payment_id: "",
+                            refund_amount: String(invoiceModal.invoice.early_checkout_refund_due),
+                            error: "",
+                          }))
+                        }
+                      >
+                        Use suggested amount
+                      </button>
+                    </div>
+                  )}
                   {refundForm.error && (
                     <AlertBanner variant="error" message={refundForm.error} />
                   )}

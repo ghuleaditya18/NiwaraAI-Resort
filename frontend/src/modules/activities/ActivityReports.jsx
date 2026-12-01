@@ -295,10 +295,9 @@ export default function ActivityReports() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Activities Reports"
-        description="Analyze activity bookings, session utilization, walk-in usage logs, and collected revenue with CSV export."
+        title="Reports"
         actions={
-          <button type="button" onClick={handleExportCsv} className={BUTTON_VARIANTS.secondary}>
+          <button type="button" onClick={handleExportCsv} className={BUTTON_VARIANTS.primary}>
             <Download size={15} />
             <span>Export CSV</span>
           </button>

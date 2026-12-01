@@ -235,7 +235,6 @@ export default function ActivitiesDashboard() {
     <div className="space-y-4">
       <PageHeader
         title="Dashboard"
-        description="Real-time activities catalogue, today's sessions, operational alerts, bookings, and daily revenue."
         actions={
           <div className="flex flex-wrap items-center gap-2">
             <button

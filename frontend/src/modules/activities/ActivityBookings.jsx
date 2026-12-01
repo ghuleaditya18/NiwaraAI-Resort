@@ -3,13 +3,16 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import {
   CalendarCheck2,
   CalendarPlus,
-  CheckCircle2,
   Clock,
+  Download,
   Eye,
   FileText,
   Footprints,
   History,
+  IndianRupee,
+  MessageCircle,
   Search,
+  Share2,
   ShieldAlert,
   Trash2,
   UserPlus,
@@ -47,6 +50,27 @@ const INITIAL_CUSTOMER_FORM = {
   email: "",
   address: "",
 };
+
+const activityInvoiceFilename = (invoice) =>
+  `${String(invoice?.invoice_number || `activity-invoice-${invoice?.id || "document"}`).replace(/[\\/:*?"<>|]/g, "-")}.pdf`;
+
+const activityWhatsAppNumber = (phone) => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (/^[6-9]\d{9}$/.test(digits)) return `91${digits}`;
+  if (/^91[6-9]\d{9}$/.test(digits)) return digits;
+  return null;
+};
+
+const activityInvoiceShareText = (booking, invoice) =>
+  `Activity Invoice ${invoice.invoice_number}\n` +
+  `Booking: ${booking.booking_number}\n` +
+  `Activity: ${booking.activity_name}\n` +
+  `Customer: ${booking.customer_name}\n` +
+  `Total: ${actMoney(invoice.total_amount)}\n` +
+  `Paid: ${actMoney(invoice.paid_amount)}\n` +
+  `Balance Due: ${actMoney(invoice.balance_due)}\n` +
+  `Payment Status: ${invoice.payment_status}\n\n` +
+  "Thank you for choosing us.";
 
 export default function ActivityBookings() {
   const navigate = useNavigate();
@@ -125,6 +149,14 @@ export default function ActivityBookings() {
   // Booking Detail Modal
   const [detailBooking, setDetailBooking] = useState(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState(null);
+  const [paymentMethod, setPaymentMethod] = useState("UPI");
+  const [paymentReference, setPaymentReference] = useState("");
+  const [paymentError, setPaymentError] = useState("");
+  const [paymentSubmitting, setPaymentSubmitting] = useState(false);
+  const [invoiceReady, setInvoiceReady] = useState(null);
+  const [invoicePdf, setInvoicePdf] = useState(null);
+  const [invoicePdfLoading, setInvoicePdfLoading] = useState(false);
 
   // Cancel Reason Modal
   const [cancelTarget, setCancelTarget] = useState(null);
@@ -465,6 +497,158 @@ export default function ActivityBookings() {
     }
   };
 
+  const openPaymentFlow = async (booking) => {
+    setDetailBooking(null);
+    setPaymentError("");
+    setPaymentReference("");
+    setPaymentMethod("UPI");
+    try {
+      let invoiceId = booking.invoice_id;
+      if (!invoiceId) {
+        const invoiceRes = await activitiesApi.createInvoice({
+          booking_id: booking.id,
+          gst_rate: 18,
+        });
+        invoiceId = invoiceRes.data.id;
+      }
+      const invoiceRes = await activitiesApi.invoiceDetail(invoiceId);
+      const invoice = invoiceRes.data;
+      if (invoice.payment_status === "Paid") {
+        await openInvoiceForSharing(booking, invoice);
+        return;
+      }
+      setPaymentTarget({ booking, invoice });
+    } catch (err) {
+      showError(actError(err));
+    }
+  };
+
+  const openInvoiceForSharing = async (booking, invoice) => {
+    setDetailBooking(null);
+    setInvoiceReady({ booking, invoice });
+    setInvoicePdf(null);
+    setInvoicePdfLoading(true);
+    try {
+      const blob = await activitiesApi.downloadInvoicePdf(invoice.id);
+      setInvoicePdf(
+        blob instanceof Blob && blob.type === "application/pdf"
+          ? blob
+          : new Blob([blob], { type: "application/pdf" })
+      );
+    } catch (err) {
+      showError(actError(err));
+    } finally {
+      setInvoicePdfLoading(false);
+    }
+  };
+
+  const openBookingInvoice = async (booking) => {
+    try {
+      const response = await activitiesApi.invoiceDetail(booking.invoice_id);
+      await openInvoiceForSharing(booking, response.data);
+    } catch (err) {
+      showError(actError(err));
+    }
+  };
+
+  const handleCollectBookingPayment = async (e) => {
+    e.preventDefault();
+    if (!paymentTarget) return;
+    setPaymentSubmitting(true);
+    setPaymentError("");
+    try {
+      const { booking, invoice } = paymentTarget;
+      const paymentRes = await activitiesApi.recordPayment(invoice.id, {
+        amount: Number(Number(invoice.balance_due).toFixed(2)),
+        payment_method: paymentMethod,
+        payment_type: "Full",
+        reference_number: paymentReference.trim() || null,
+      });
+      const paidInvoice = paymentRes.data?.invoice || invoice;
+      setPaymentTarget(null);
+      showSuccess(`Full payment received for ${booking.booking_number}.`);
+      await loadData();
+      if (detailBooking?.id === booking.id) await openDetail(booking.id);
+      await openInvoiceForSharing(booking, paidInvoice);
+    } catch (err) {
+      setPaymentError(actError(err));
+    } finally {
+      setPaymentSubmitting(false);
+    }
+  };
+
+  const openInvoicePdf = () => {
+    if (!invoicePdf) return;
+    const url = URL.createObjectURL(invoicePdf);
+    window.open(url, "_blank", "noopener,noreferrer");
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+
+  const downloadInvoicePdf = () => {
+    if (!invoicePdf || !invoiceReady) return;
+    const url = URL.createObjectURL(invoicePdf);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = activityInvoiceFilename(invoiceReady.invoice);
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60000);
+    showSuccess(`Downloaded ${activityInvoiceFilename(invoiceReady.invoice)}.`);
+  };
+
+  const openInvoiceWhatsApp = () => {
+    if (!invoiceReady) return;
+    const phone = activityWhatsAppNumber(invoiceReady.booking.customer_phone);
+    if (!phone) {
+      showError("This customer does not have a valid Indian WhatsApp mobile number.");
+      return;
+    }
+    const text = activityInvoiceShareText(invoiceReady.booking, invoiceReady.invoice);
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    showSuccess(`WhatsApp opened for ${invoiceReady.booking.customer_name} with invoice details ready to send.`);
+  };
+
+  const shareInvoicePdf = async () => {
+    if (!invoicePdf || !invoiceReady) return;
+    const phone = activityWhatsAppNumber(invoiceReady.booking.customer_phone);
+    const file = new File([invoicePdf], activityInvoiceFilename(invoiceReady.invoice), {
+      type: "application/pdf",
+    });
+    const canShareFile = (() => {
+      try {
+        return (
+        typeof navigator.share === "function" &&
+        typeof navigator.canShare === "function" &&
+          navigator.canShare({ files: [file] })
+        );
+      } catch {
+        return false;
+      }
+    })();
+    if (canShareFile) {
+      try {
+        await navigator.share({
+          title: `Activity Invoice ${invoiceReady.invoice.invoice_number}`,
+          text: activityInvoiceShareText(invoiceReady.booking, invoiceReady.invoice),
+          files: [file],
+        });
+      } catch (err) {
+        if (err.name !== "AbortError") showError("Could not share invoice. Download it to share manually.");
+      }
+    } else {
+      downloadInvoicePdf();
+      if (phone) {
+        const text = activityInvoiceShareText(invoiceReady.booking, invoiceReady.invoice);
+        window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+        showSuccess("Invoice PDF downloaded and WhatsApp opened. Attach the PDF and send it to the customer.");
+      } else {
+        showError("Invoice PDF downloaded. The customer does not have a valid WhatsApp number to open a chat.");
+      }
+    }
+  };
+
   const handleConfirmCancel = async (e) => {
     e.preventDefault();
     if (!cancelTarget) return;
@@ -687,9 +871,29 @@ export default function ActivityBookings() {
               type="button"
               onClick={() => handleStatusTransition(b.id, "Confirmed")}
               title="Confirm Booking"
-              className="rounded-lg p-1.5 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+              className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
             >
-              <CheckCircle2 size={15} />
+              Confirm
+            </button>
+          )}
+          {b.status === "Confirmed" && b.payment_status !== "Paid" && Number(b.total_amount) > 0 && (
+            <button
+              type="button"
+              onClick={() => openPaymentFlow(b)}
+              title="Collect Full Payment"
+              className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+            >
+              Payment
+            </button>
+          )}
+          {b.status === "Confirmed" && (b.payment_status === "Paid" || Number(b.total_amount) === 0) && (
+            <button
+              type="button"
+              onClick={() => handleStatusTransition(b.id, "Completed")}
+              title="Mark Activity Completed"
+              className="rounded-lg px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 cursor-pointer"
+            >
+              Complete
             </button>
           )}
           {["Pending", "Confirmed"].includes(b.status) && (
@@ -766,8 +970,7 @@ export default function ActivityBookings() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Bookings & Walk-In Operations"
-        description="Dedicated workflows for Time Slot resource reservations, Scheduled Session bookings, and Walk-In usage logs."
+        title="Bookings"
         actions={
           <button
             type="button"
@@ -1460,6 +1663,106 @@ export default function ActivityBookings() {
         </form>
       </Modal>
 
+      {/* FULL PAYMENT MODAL */}
+      <Modal
+        isOpen={Boolean(paymentTarget)}
+        onClose={() => setPaymentTarget(null)}
+        title={`Collect Full Payment${paymentTarget?.invoice?.invoice_number ? ` · ${paymentTarget.invoice.invoice_number}` : ""}`}
+        size="sm"
+      >
+        {paymentTarget && (
+          <form onSubmit={handleCollectBookingPayment} className="space-y-3">
+            {paymentError && <AlertBanner variant="error" message={paymentError} />}
+            <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 p-3 text-xs">
+              <p className="font-bold">One-time payment required before the activity starts.</p>
+              <div className="mt-2 flex justify-between"><span>Booking</span><strong>{paymentTarget.booking.booking_number}</strong></div>
+              <div className="mt-1 flex justify-between"><span>Invoice total due</span><strong className="text-sm">{actMoney(paymentTarget.invoice.balance_due)}</strong></div>
+              <p className="mt-2 text-stone-600 dark:text-stone-300">The full outstanding amount will be recorded as one payment. No installments are available.</p>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Payment Method *</label>
+              <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className={INPUT_STYLES.select}>
+                {["Cash", "UPI", "Card", "Net Banking"].map((method) => <option key={method} value={method}>{method}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-bold">Reference Number</label>
+              <input
+                type="text"
+                value={paymentReference}
+                onChange={(e) => setPaymentReference(e.target.value)}
+                placeholder="UPI / Card / Receipt reference"
+                className={INPUT_STYLES.base}
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setPaymentTarget(null)} className={BUTTON_VARIANTS.secondary}>Cancel</button>
+              <button type="submit" disabled={paymentSubmitting} className={BUTTON_VARIANTS.primary}>
+                {paymentSubmitting ? "Recording..." : `Record Full Payment · ${actMoney(paymentTarget.invoice.balance_due)}`}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {/* PAID INVOICE SHARE MODAL */}
+      <Modal
+        isOpen={Boolean(invoiceReady)}
+        onClose={() => {
+          const bookingId = invoiceReady?.booking?.id;
+          setInvoiceReady(null);
+          setInvoicePdf(null);
+          if (bookingId) openDetail(bookingId);
+        }}
+        title="Payment Complete · Invoice Ready"
+        size="sm"
+      >
+        {invoiceReady && (
+          <div className="space-y-4">
+            <AlertBanner
+              variant="success"
+              title="Full payment recorded"
+              message={`${invoiceReady.invoice.invoice_number} is ready to share with ${invoiceReady.booking.customer_name}.`}
+            />
+            <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-3 text-xs space-y-1">
+              <div className="flex justify-between"><span>Booking</span><strong>{invoiceReady.booking.booking_number}</strong></div>
+              <div className="flex justify-between"><span>Invoice</span><strong>{invoiceReady.invoice.invoice_number}</strong></div>
+              <div className="flex justify-between"><span>Paid</span><strong className="text-emerald-600">{actMoney(invoiceReady.invoice.total_amount)}</strong></div>
+            </div>
+            {invoicePdfLoading && <p className="text-xs text-stone-500">Preparing invoice PDF...</p>}
+            {!invoicePdfLoading && !invoicePdf && <AlertBanner variant="warning" message="Payment was recorded. The invoice PDF could not be prepared; open this booking again to retry." />}
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" disabled={!invoicePdf || invoicePdfLoading} onClick={openInvoicePdf} className={BUTTON_VARIANTS.secondary}>
+                <FileText size={14} /> Open Invoice
+              </button>
+              <button type="button" onClick={openInvoiceWhatsApp} className={BUTTON_VARIANTS.secondary}>
+                <MessageCircle size={14} /> WhatsApp
+              </button>
+              <button type="button" disabled={!invoicePdf || invoicePdfLoading} onClick={shareInvoicePdf} className={BUTTON_VARIANTS.secondary}>
+                <Share2 size={14} /> Share PDF
+              </button>
+              <button type="button" disabled={!invoicePdf || invoicePdfLoading} onClick={downloadInvoicePdf} className={BUTTON_VARIANTS.primary}>
+                <Download size={14} /> Download Invoice
+              </button>
+            </div>
+            <div className="flex justify-end border-t border-[#E5E9F0] dark:border-[#1E293B] pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  const bookingId = invoiceReady.booking.id;
+                  setInvoiceReady(null);
+                  setInvoicePdf(null);
+                  openDetail(bookingId);
+                }}
+                className={BUTTON_VARIANTS.success}
+              >
+                Return to Booking
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       {/* BOOKING DETAIL & HISTORY MODAL */}
       <Modal
         isOpen={Boolean(detailBooking)}
@@ -1545,32 +1848,24 @@ export default function ActivityBookings() {
             {/* LIFECYCLE ACTIONS */}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E5E9F0] dark:border-[#1E293B]">
               <div className="flex flex-wrap gap-2">
-                {detailBooking.invoice_id ? (
+                {detailBooking.invoice_id && detailBooking.payment_status === "Paid" ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      const invNum = detailBooking.invoice_number;
-                      setDetailBooking(null);
-                      navigate(`/activities/invoices?search=${invNum}`);
-                    }}
+                    onClick={() => openBookingInvoice(detailBooking)}
                     className={BUTTON_VARIANTS.secondary}
                   >
                     <FileText size={14} />
-                    <span>Invoice {detailBooking.invoice_number} ({detailBooking.payment_status})</span>
+                    <span>Open / Share Invoice {detailBooking.invoice_number}</span>
                   </button>
                 ) : (
-                  detailBooking.status !== "Cancelled" && (
+                  detailBooking.status === "Confirmed" && Number(detailBooking.total_amount) > 0 && (
                     <button
                       type="button"
-                      onClick={() => {
-                        const id = detailBooking.id;
-                        setDetailBooking(null);
-                        navigate(`/activities/invoices?bookingId=${id}`);
-                      }}
-                      className={BUTTON_VARIANTS.secondary}
+                      onClick={() => openPaymentFlow(detailBooking)}
+                      className={BUTTON_VARIANTS.primary}
                     >
-                      <FileText size={14} />
-                      <span>Generate Invoice</span>
+                      <IndianRupee size={14} />
+                      <span>{detailBooking.payment_status === "Partially Paid" ? "Collect Remaining Balance" : "Collect Full Payment"}</span>
                     </button>
                   )
                 )}
@@ -1595,13 +1890,15 @@ export default function ActivityBookings() {
                     >
                       Mark No Show
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => handleStatusTransition(detailBooking.id, "Completed")}
-                      className={BUTTON_VARIANTS.success}
-                    >
-                      Complete Booking
-                    </button>
+                    {(detailBooking.payment_status === "Paid" || Number(detailBooking.total_amount) === 0) && (
+                      <button
+                        type="button"
+                        onClick={() => handleStatusTransition(detailBooking.id, "Completed")}
+                        className={BUTTON_VARIANTS.success}
+                      >
+                        Complete Activity
+                      </button>
+                    )}
                   </>
                 )}
                 {["Pending", "Confirmed"].includes(detailBooking.status) && (

@@ -1,7 +1,7 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 
 /**
- * Standard DineFlow Pagination Component
+ * Standard NiwaraAI pagination component
  *
  * @param {number} currentPage - Active page (1-indexed)
  * @param {number} totalPages - Total available pages

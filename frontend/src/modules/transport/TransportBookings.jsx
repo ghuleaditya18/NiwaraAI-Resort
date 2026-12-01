@@ -1,17 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import {
   CalendarPlus,
   Car,
   CheckCircle2,
+  CreditCard,
   Edit3,
   Eye,
-  FilePlus2,
   Navigation,
   Plus,
   Search,
   UserPlus,
-  XCircle,
 } from "lucide-react";
 
 import AlertBanner from "../../components/AlertBanner";
@@ -22,6 +21,7 @@ import { useNotification } from "../../context/NotificationContext";
 import { BUTTON_VARIANTS, CARD_STYLES, INPUT_STYLES } from "../../utils/themeTokens";
 import { validateEmailAddress, validateMobileNumber } from "../../utils/validation";
 import VillaDataTable from "../villas/VillaDataTable";
+import TransportInvoiceDialog from "./TransportInvoiceDialog";
 import {
   kolkataCurrentTimeHHMM,
   kolkataTodayIso,
@@ -43,20 +43,15 @@ const BOOKING_TYPES = [
   "Custom Transport",
 ];
 const BOOKING_STATUSES = [
-  "Pending",
-  "Confirmed",
   "Assigned",
   "Driver En Route",
-  "In Progress",
+  "Picked",
   "Completed",
-  "Cancelled",
-  "No Show",
 ];
 
 const INITIAL_CUSTOMER = { full_name: "", phone: "", email: "", address: "" };
 
 export default function TransportBookings() {
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { showSuccess, showError } = useNotification();
 
@@ -132,6 +127,12 @@ export default function TransportBookings() {
   const [tripModal, setTripModal] = useState(null); // { booking, targetStatus }
   const [tripForm, setTripForm] = useState({ reason: "", start_odometer_km: "", end_odometer_km: "", remarks: "" });
   const [updatingTrip, setUpdatingTrip] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState(null);
+  const [paymentMethod, setPaymentMethod] = useState("Cash");
+  const [paymentReference, setPaymentReference] = useState("");
+  const [paymentError, setPaymentError] = useState("");
+  const [paymentSubmitting, setPaymentSubmitting] = useState(false);
+  const [invoiceReady, setInvoiceReady] = useState(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -443,9 +444,9 @@ export default function TransportBookings() {
     if ((!editingBooking || timeChangedInEdit) && isPastSelection(form.pickup_date, form.pickup_time)) {
       nextFieldErrors.pickup_time = "Choose the current time or a future pickup time.";
     }
-    if ((form.vehicle_id && !form.driver_id) || (form.driver_id && !form.vehicle_id)) {
-      nextFieldErrors.vehicle_id = "Assign a vehicle and driver together, or leave both unassigned.";
-      nextFieldErrors.driver_id = "Assign a vehicle and driver together, or leave both unassigned.";
+    if (!form.vehicle_id || !form.driver_id) {
+      nextFieldErrors.vehicle_id = "Select an available vehicle before saving.";
+      nextFieldErrors.driver_id = "Select an eligible driver before saving.";
     }
     setFieldErrors(nextFieldErrors);
     if (Object.keys(nextFieldErrors).length > 0) {
@@ -566,6 +567,64 @@ export default function TransportBookings() {
     }
   };
 
+  const handleAdvanceStatus = async (booking, nextStatus) => {
+    try {
+      const res = await transportApi.updateTripStatus(booking.id, { status: nextStatus });
+      if (detailBooking?.id === booking.id) setDetailBooking(res.data);
+      showSuccess(`Booking ${booking.booking_number} updated to ${nextStatus}.`);
+      await loadData();
+    } catch (err) {
+      showError(trnError(err));
+    }
+  };
+
+  const openBookingPayment = async (booking) => {
+    setPaymentError("");
+    setPaymentReference("");
+    setPaymentMethod("Cash");
+    try {
+      let invoiceResponse;
+      if (booking.invoice_id) {
+        invoiceResponse = await transportApi.invoiceDetail(booking.invoice_id);
+      } else {
+        invoiceResponse = await transportApi.createInvoice({ booking_id: booking.id, gst_rate: 5 });
+        await loadData();
+      }
+      const invoice = invoiceResponse.data;
+      if (invoice.payment_status === "Paid") {
+        setInvoiceReady(invoice);
+        return;
+      }
+      setPaymentTarget({ booking, invoice });
+    } catch (err) {
+      showError(trnError(err));
+    }
+  };
+
+  const handleBookingPayment = async (e) => {
+    e.preventDefault();
+    if (!paymentTarget) return;
+    setPaymentSubmitting(true);
+    setPaymentError("");
+    try {
+      const { booking, invoice } = paymentTarget;
+      const response = await transportApi.recordPayment(invoice.id, {
+        amount: Number(Number(invoice.balance_due).toFixed(2)),
+        payment_method: paymentMethod,
+        payment_type: "Full",
+        reference_number: paymentReference.trim() || null,
+      });
+      setPaymentTarget(null);
+      setInvoiceReady(response.data.invoice);
+      showSuccess(`Full payment received for ${booking.booking_number}.`);
+      await loadData();
+    } catch (err) {
+      setPaymentError(trnError(err));
+    } finally {
+      setPaymentSubmitting(false);
+    }
+  };
+
   const netPreview = Math.max(
     0,
     Number(form.base_price !== "" ? form.base_price : computeSuggestedPrice(form)) +
@@ -622,23 +681,32 @@ export default function TransportBookings() {
       label: "Actions",
       align: "right",
       render: (b) => (
-        <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+        <div className="flex min-w-[290px] flex-wrap justify-end gap-1.5" onClick={(e) => e.stopPropagation()}>
           <button type="button" onClick={() => openDetail(b.id)} className="p-1.5 rounded-lg text-stone-500 hover:text-amber-600 cursor-pointer" title="View & Manage">
             <Eye size={15} />
           </button>
-          {!["Completed", "Cancelled", "No Show"].includes(b.status) && (
+          {b.status !== "Completed" && (
             <button type="button" onClick={() => openEditBooking(b)} className="p-1.5 rounded-lg text-stone-500 hover:text-amber-600 cursor-pointer" title="Edit booking">
               <Edit3 size={15} />
             </button>
           )}
-          {!b.invoice_id && b.status !== "Cancelled" && (
+          {nextStatuses(b.status).map((nextStatus) => (
+            <button
+              key={nextStatus}
+              type="button"
+              onClick={() => handleAdvanceStatus(b, nextStatus)}
+              className={`${BUTTON_VARIANTS.primary} !px-2 !py-1 text-[11px]`}
+            >
+              {nextStatus === "Completed" ? "Complete Trip" : `Mark ${nextStatus}`}
+            </button>
+          ))}
+          {b.status === "Completed" && (
             <button
               type="button"
-              onClick={() => navigate(`/transport/invoices?bookingId=${b.id}`)}
-              className="p-1.5 rounded-lg text-stone-500 hover:text-emerald-600 cursor-pointer"
-              title="Generate invoice"
+              onClick={() => openBookingPayment(b)}
+              className={`${b.payment_status === "Paid" ? BUTTON_VARIANTS.secondary : BUTTON_VARIANTS.success} !px-2 !py-1 text-[11px]`}
             >
-              <FilePlus2 size={15} />
+              {b.payment_status === "Paid" ? "Open Invoice" : "Collect Payment"}
             </button>
           )}
         </div>
@@ -648,11 +716,9 @@ export default function TransportBookings() {
 
   const nextStatuses = (status) => {
     const map = {
-      Pending: ["Confirmed", "Cancelled", "No Show"],
-      Confirmed: ["Cancelled", "No Show"],
-      Assigned: ["Driver En Route", "In Progress", "Cancelled", "No Show"],
-      "Driver En Route": ["In Progress", "Cancelled", "No Show"],
-      "In Progress": ["Completed", "Cancelled"],
+      Assigned: ["Driver En Route"],
+      "Driver En Route": ["Picked"],
+      Picked: ["Completed"],
     };
     return map[status] || [];
   };
@@ -1009,10 +1075,10 @@ export default function TransportBookings() {
               </p>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Assign Vehicle (≥ {form.passenger_count} seats)</label>
+                  <label className="block text-xs font-semibold mb-1">Assign Vehicle * (≥ {form.passenger_count} seats)</label>
                   <select value={form.vehicle_id} onChange={(e) => { setForm({ ...form, vehicle_id: e.target.value }); setFieldErrors((p) => ({ ...p, vehicle_id: "", driver_id: "" })); }} aria-invalid={Boolean(fieldErrors.vehicle_id)} className={`${INPUT_STYLES.select} ${fieldErrors.vehicle_id ? "border-red-500 focus:border-red-500" : ""}`}>
                     <option value="">
-                      {availData.available_vehicles.length === 0 ? `No vehicles with ≥ ${form.passenger_count} seats available` : "Leave Unassigned"}
+                      {availData.available_vehicles.length === 0 ? `No vehicles with ≥ ${form.passenger_count} seats available` : "Select a vehicle..."}
                     </option>
                     {availData.available_vehicles.map((v) => (
                       <option key={v.id} value={v.id}>{v.vehicle_name} ({v.registration_number} · {v.seating_capacity} seats)</option>
@@ -1021,9 +1087,9 @@ export default function TransportBookings() {
                   {fieldErrors.vehicle_id && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{fieldErrors.vehicle_id}</p>}
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Assign Driver</label>
+                  <label className="block text-xs font-semibold mb-1">Assign Driver *</label>
                   <select value={form.driver_id} onChange={(e) => { setForm({ ...form, driver_id: e.target.value }); setFieldErrors((p) => ({ ...p, vehicle_id: "", driver_id: "" })); }} aria-invalid={Boolean(fieldErrors.driver_id)} className={`${INPUT_STYLES.select} ${fieldErrors.driver_id ? "border-red-500 focus:border-red-500" : ""}`}>
-                    <option value="">Leave Unassigned</option>
+                    <option value="">Select a driver...</option>
                     {availData.available_drivers.map((d) => (
                       <option key={d.id} value={d.id}>{d.driver_name} ({d.phone})</option>
                     ))}
@@ -1165,12 +1231,12 @@ export default function TransportBookings() {
                 <span className="text-xs font-semibold text-[#64748B] dark:text-[#8A9AB2]">{detailBooking.booking_type}</span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                {!["Completed", "Cancelled", "No Show"].includes(detailBooking.status) && (
+                {detailBooking.status !== "Completed" && (
                   <button type="button" onClick={() => openEditBooking(detailBooking)} className={BUTTON_VARIANTS.secondary}>
                     <Edit3 size={14} /> Edit Booking
                   </button>
                 )}
-                {!["Completed", "Cancelled", "No Show"].includes(detailBooking.status) && (
+                {detailBooking.status !== "Completed" && (
                   <button type="button" onClick={() => openAssignModal(detailBooking)} className={BUTTON_VARIANTS.secondary}>
                     <Car size={14} /> {detailBooking.vehicle_id ? "Reassign Fleet" : "Assign Vehicle & Driver"}
                   </button>
@@ -1183,12 +1249,17 @@ export default function TransportBookings() {
                       setTripForm({ reason: "", start_odometer_km: "", end_odometer_km: "", remarks: "" });
                       setTripModal({ booking: detailBooking, targetStatus: st });
                     }}
-                    className={st === "Cancelled" || st === "No Show" ? BUTTON_VARIANTS.danger : BUTTON_VARIANTS.primary}
+                    className={BUTTON_VARIANTS.primary}
                   >
-                    {st === "Completed" ? <CheckCircle2 size={14} /> : st === "Cancelled" ? <XCircle size={14} /> : <Navigation size={14} />}
+                    {st === "Completed" ? <CheckCircle2 size={14} /> : <Navigation size={14} />}
                     <span>{st}</span>
                   </button>
                 ))}
+                {detailBooking.status === "Completed" && (
+                  <button type="button" onClick={() => openBookingPayment(detailBooking)} className={BUTTON_VARIANTS.success}>
+                    <CreditCard size={14} /> {detailBooking.payment_status === "Paid" ? "Open Invoice" : "Collect Payment"}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1300,13 +1371,7 @@ export default function TransportBookings() {
       >
         {tripModal && (
           <form onSubmit={handleTripStatusSubmit} className="space-y-3">
-            {tripModal.targetStatus === "Cancelled" && (
-              <div>
-                <label className="block text-xs font-semibold mb-1">Cancellation Reason *</label>
-                <textarea required minLength={3} rows={2} value={tripForm.reason} onChange={(e) => setTripForm({ ...tripForm, reason: e.target.value })} className={INPUT_STYLES.base} />
-              </div>
-            )}
-            {tripModal.targetStatus === "In Progress" && (
+            {tripModal.targetStatus === "Picked" && (
               <div>
                 <label className="block text-xs font-semibold mb-1">Start Odometer Reading (km)</label>
                 <input type="number" min={0} value={tripForm.start_odometer_km} onChange={(e) => setTripForm({ ...tripForm, start_odometer_km: e.target.value })} className={INPUT_STYLES.base} />
@@ -1329,6 +1394,43 @@ export default function TransportBookings() {
           </form>
         )}
       </Modal>
+
+      <Modal
+        isOpen={Boolean(paymentTarget)}
+        onClose={() => setPaymentTarget(null)}
+        title={paymentTarget ? `Collect Payment · ${paymentTarget.booking.booking_number}` : "Collect Payment"}
+        size="sm"
+      >
+        {paymentTarget && (
+          <form onSubmit={handleBookingPayment} className="space-y-3">
+            {paymentError && <AlertBanner variant="error" title="Payment Error" message={paymentError} />}
+            <div className="rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-[#F8FAFC] dark:bg-[#151D29] p-3 text-xs space-y-1.5">
+              <div className="flex justify-between"><span>Invoice</span><strong>{paymentTarget.invoice.invoice_number}</strong></div>
+              <div className="flex justify-between"><span>Invoice Total</span><strong>{trnMoney(paymentTarget.invoice.total_amount)}</strong></div>
+              <div className="flex justify-between"><span>Amount Due</span><strong className="text-emerald-600">{trnMoney(paymentTarget.invoice.balance_due)}</strong></div>
+            </div>
+            <p className="text-xs text-[#64748B] dark:text-[#8A9AB2]">Transport bookings are paid in one full payment.</p>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Payment Method *</label>
+              <select value={paymentMethod} onChange={(e) => setPaymentMethod(e.target.value)} className={INPUT_STYLES.select}>
+                {["Cash", "UPI", "Card", "Net Banking"].map((method) => <option key={method} value={method}>{method}</option>)}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Reference Number</label>
+              <input value={paymentReference} onChange={(e) => setPaymentReference(e.target.value)} className={INPUT_STYLES.base} placeholder="UPI / card / receipt reference" />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setPaymentTarget(null)} className={BUTTON_VARIANTS.secondary}>Cancel</button>
+              <button type="submit" disabled={paymentSubmitting} className={BUTTON_VARIANTS.success}>
+                {paymentSubmitting ? "Recording..." : "Record Full Payment"}
+              </button>
+            </div>
+          </form>
+        )}
+      </Modal>
+
+      {invoiceReady && <TransportInvoiceDialog invoice={invoiceReady} onClose={() => setInvoiceReady(null)} />}
     </div>
   );
 }

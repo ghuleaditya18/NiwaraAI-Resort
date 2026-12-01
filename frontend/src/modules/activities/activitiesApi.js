@@ -37,6 +37,7 @@ export const activitiesApi = {
 
   // Activities CRUD
   list: (params) => api.get(`${base}/activities`, { params }),
+  suggestCode: (name) => api.get(`${base}/activities/code-suggestion`, { params: { name } }),
   detail: (id) => api.get(`${base}/activities/${id}`),
   create: (data) => api.post(`${base}/activities`, data),
   update: (id, data) => api.patch(`${base}/activities/${id}`, data),

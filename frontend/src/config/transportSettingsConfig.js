@@ -3,7 +3,7 @@
  */
 
 export const TRANSPORT_ABOUT_CONFIG = {
-  applicationName: "NewaraAI",
+  applicationName: "NiwaraAI",
   version: "1.0.0",
   modules: "Restaurant Management, Spa & Wellness, Villas & Units, Packages, Activities Management, Transport Management",
   timezone: "Asia/Kolkata (IST)",
@@ -11,7 +11,7 @@ export const TRANSPORT_ABOUT_CONFIG = {
   bookingLifecycle: "Pending -> Confirmed -> Assigned -> Driver En Route -> In Progress -> Completed",
   alternateStatuses: "Cancelled (requires reason), No Show",
   loginRoute: "/login/transport",
-  copyright: "© 2026 NewaraAI Hospitality Platform",
+  copyright: "© 2026 NiwaraAI Hospitality Platform",
 };
 
 export const TRANSPORT_HELP_SECTIONS = [
@@ -71,7 +71,7 @@ export const TRANSPORT_HELP_SECTIONS = [
     items: [
       {
         q: "What payment types and methods are supported?",
-        a: "Transport Invoices reuse the shared NewaraAI billing engine and support Cash, UPI, Card, and Net Banking across Advance, Partial, Full, and Refund entries with downloadable PDF receipts.",
+        a: "Transport Invoices reuse the shared NiwaraAI billing engine and support Cash, UPI, Card, and Net Banking across Advance, Partial, Full, and Refund entries with downloadable PDF receipts.",
       },
       {
         q: "Where can I review vehicle operating costs and utilization?",

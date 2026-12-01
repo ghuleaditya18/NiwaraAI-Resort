@@ -40,6 +40,7 @@ const DAYS_OF_WEEK = [
 export default function SpaStaff() {
   const { showSuccess, showError, confirm } = useNotification();
   const [staffList, setStaffList] = useState([]);
+  const [serviceCategories, setServiceCategories] = useState([]);
   const { selectedIds, toggle, toggleMany, clear } = useBulkSelection();
   const [viewingStaff, setViewingStaff] = useState(null);
   const [statusUpdatingId, setStatusUpdatingId] = useState(null);
@@ -59,7 +60,7 @@ export default function SpaStaff() {
     designation: "Spa Therapist",
     email: "",
     phone: "",
-    specialization: "",
+    category_ids: [],
     is_therapist: true,
     is_active: true,
   });
@@ -83,9 +84,13 @@ export default function SpaStaff() {
       setError(null);
       const params = {};
       if (filterTherapist === "therapists") params.therapists_only = true;
-      const res = await spaApi.getStaff(params);
+      const [res, categoriesRes] = await Promise.all([
+        spaApi.getStaff(params),
+        spaApi.getServiceCategories(true),
+      ]);
       const data = Array.isArray(res?.data) ? res.data : [];
       setStaffList(data);
+      setServiceCategories(Array.isArray(categoriesRes?.data) ? categoriesRes.data : []);
     } catch (err) {
       setError(err.response?.data?.detail || "Failed to load staff list");
       setStaffList([]);
@@ -106,7 +111,7 @@ export default function SpaStaff() {
       designation: "Spa Therapist",
       email: "",
       phone: "",
-      specialization: "",
+      category_ids: [],
       is_therapist: true,
       is_active: true,
     });
@@ -125,7 +130,7 @@ export default function SpaStaff() {
       designation: staff.designation || "Spa Therapist",
       email: staff.email || "",
       phone: staff.phone || "",
-      specialization: staff.specialization || "",
+      category_ids: (staff.category_ids || []).map(Number),
       is_therapist: staff.is_therapist ?? true,
       is_active: staff.is_active ?? true,
     });
@@ -146,6 +151,9 @@ export default function SpaStaff() {
     if (!staffForm.phone.trim()) {
       nextFieldErrors.phone = "Contact phone number is required.";
     }
+    if (staffForm.is_therapist && staffForm.category_ids.length === 0) {
+      nextFieldErrors.category_ids = "Select at least one treatment category for this therapist.";
+    }
     setFieldErrors(nextFieldErrors);
     if (Object.keys(nextFieldErrors).length > 0) {
       return;
@@ -158,7 +166,7 @@ export default function SpaStaff() {
         designation: staffForm.designation.trim() || (staffForm.is_therapist ? "Therapist" : "Attendant"),
         phone: staffForm.phone.trim(),
         email: staffForm.email.trim() || null,
-        specialization: staffForm.specialization.trim() || null,
+        category_ids: staffForm.is_therapist ? staffForm.category_ids.map(Number) : [],
         is_therapist: Boolean(staffForm.is_therapist),
         is_active: Boolean(staffForm.is_active),
       };
@@ -462,7 +470,20 @@ export default function SpaStaff() {
                         </div>
                       </td>
                       <td className="px-3.5 py-2.5 text-stone-700 dark:text-stone-300">{staff.is_therapist ? "Therapist" : staff.designation || "Support Staff"}</td>
-                      <td className="px-3.5 py-2.5 text-stone-600 dark:text-stone-400">{staff.specialization || "—"}</td>
+                      <td className="px-3.5 py-2.5 text-stone-600 dark:text-stone-400">
+                        {staff.specialization_categories?.length ? (
+                          <div className="space-y-1.5">
+                            {staff.specialization_categories.map((category) => (
+                              <div key={category.id}>
+                                <div className="font-medium text-stone-800 dark:text-stone-200">{category.name}</div>
+                                {category.services?.length > 0 && (
+                                  <div className="text-[11px] text-stone-500 dark:text-stone-400">{category.services.join(", ")}</div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </td>
                       <td className="px-3.5 py-2.5 text-xs text-stone-600 dark:text-stone-400">
                         <div>{staff.phone || "—"}</div>
                         {staff.email && <div className="max-w-[220px] truncate">{staff.email}</div>}
@@ -509,7 +530,17 @@ export default function SpaStaff() {
             </div>
             <div className="grid grid-cols-2 gap-x-4 gap-y-2 border-t border-stone-100 pt-3 text-xs dark:border-stone-800">
               <span className="text-stone-500">Role</span><span>{viewingStaff.is_therapist ? "Therapist" : viewingStaff.designation || "Support Staff"}</span>
-              <span className="text-stone-500">Specialization</span><span>{viewingStaff.specialization || "—"}</span>
+              <span className="text-stone-500">Specialization</span>
+              <span>
+                {viewingStaff.specialization_categories?.length
+                  ? viewingStaff.specialization_categories.map((category) => (
+                      <span key={category.id} className="mb-1 block">
+                        <b>{category.name}</b>
+                        {category.services?.length > 0 && <small className="block text-stone-500">{category.services.join(", ")}</small>}
+                      </span>
+                    ))
+                  : null}
+              </span>
               <span className="text-stone-500">Phone</span><span>{viewingStaff.phone || "—"}</span>
               <span className="text-stone-500">Email</span><span className="break-all">{viewingStaff.email || "—"}</span>
               <span className="text-stone-500">Status</span><span>{viewingStaff.is_active ? "Active" : "Inactive"}</span>
@@ -600,16 +631,38 @@ export default function SpaStaff() {
           </div>
 
           <div>
-            <label className="block text-xs font-semibold text-stone-700 dark:text-stone-300 mb-1">
-              Specialization
+            <label className="mb-1 block text-xs font-semibold text-stone-700 dark:text-stone-300">
+              Treatment Categories {staffForm.is_therapist ? "*" : "(optional)"}
             </label>
-            <input
-              type="text"
-              placeholder="e.g. Deep Tissue, Swedish, Facial"
-              value={staffForm.specialization}
-              onChange={(e) => setStaffForm({ ...staffForm, specialization: e.target.value })}
-              className="w-full rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#151D29] px-3.5 py-2 text-xs sm:text-sm text-stone-900 dark:text-white focus:border-[#F59E0B] focus:outline-none"
-            />
+            <div className="max-h-44 space-y-1 overflow-y-auto rounded-xl border border-stone-200 bg-white p-2 dark:border-stone-800 dark:bg-[#151D29]">
+              {serviceCategories.map((category) => {
+                const selected = staffForm.category_ids.includes(Number(category.id));
+                return (
+                  <label key={category.id} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-stone-50 dark:hover:bg-stone-800">
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={() => {
+                        setStaffForm((previous) => ({
+                          ...previous,
+                          category_ids: selected
+                            ? previous.category_ids.filter((id) => Number(id) !== Number(category.id))
+                            : [...previous.category_ids, Number(category.id)],
+                        }));
+                        setFieldErrors((previous) => ({ ...previous, category_ids: "" }));
+                      }}
+                      className="h-4 w-4 accent-[#F59E0B]"
+                    />
+                    <span>{category.name}</span>
+                  </label>
+                );
+              })}
+              {serviceCategories.length === 0 && (
+                <p className="px-2 py-1 text-xs text-stone-500">Create treatment categories before assigning a therapist.</p>
+              )}
+            </div>
+            {fieldErrors.category_ids && <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{fieldErrors.category_ids}</p>}
+            <p className="mt-1 text-[11px] text-stone-500">The selected categories determine which therapists can be assigned to treatments.</p>
           </div>
 
           <div className="grid grid-cols-2 gap-3">

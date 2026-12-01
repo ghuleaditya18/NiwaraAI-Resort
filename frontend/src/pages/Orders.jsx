@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 import {
   ShoppingCart,
   Plus,
@@ -35,7 +35,6 @@ import {
   updateOrderItem,
   removeOrderItem,
   updateOrderStatus,
-  recordOrderPayment,
   bulkArchiveOrders,
   restoreOrder,
   deleteArchivedOrder,
@@ -43,6 +42,7 @@ import {
   bulkDeleteArchivedOrders,
   bulkRestoreOrders,
 } from "../services/orderService";
+import { cancelDiningSession, closeDiningSession, getDiningSession } from "../services/diningSessionService";
 import DateFilter from "../components/DateFilter";
 import PageHeader from "../components/PageHeader";
 import Modal from "../components/Modal";
@@ -63,10 +63,13 @@ import {
 const EMPTY_FORM = {
   customer_id: "",
   table_id: "",
+  guest_count: "",
   special_instructions: "",
 };
 
-const PAYMENT_METHODS = ["Cash", "UPI", "Card", "Net Banking"];
+const getDisplayOrderAction = (order) => {
+  return getContextualOrderAction(order);
+};
 
 // ==========================================
 // HELPERS
@@ -128,9 +131,21 @@ const formatOrderDateTime = (dateStr) => {
   }
 };
 
-const getPaymentBadge = (paymentStatus, outstandingBalance) => {
+const getPaymentBadge = (paymentStatus, outstandingBalance, orderStatus) => {
   const norm = String(paymentStatus || "").trim().toUpperCase();
   const outstanding = Number(outstandingBalance ?? 0);
+
+  if (String(orderStatus || "").trim().toUpperCase() === "CANCELLED") {
+    return (
+      <span
+        title="The order is cancelled. Any payment already collected remains in the invoice history."
+        className="inline-flex items-center gap-1 rounded-full border border-red-200 bg-red-50 px-2.5 py-0.5 text-xs font-semibold text-red-700 dark:border-red-800/80 dark:bg-red-950/50 dark:text-red-300"
+      >
+        <Ban size={12} />
+        <span>Cancelled</span>
+      </span>
+    );
+  }
 
   if (norm === "PAID" || (norm !== "PENDING" && outstanding <= 0 && paymentStatus)) {
     return (
@@ -192,14 +207,14 @@ function OrderWorkflowStepper({ status }) {
           Order Lifecycle
         </span>
         <span className="text-xs font-semibold text-stone-700 dark:text-stone-300">
-          Stage {currentStep > 0 ? currentStep : 1} of 5:{" "}
+          Stage {currentStep > 0 ? currentStep : 1} of {ORDER_WORKFLOW_STAGES.length}:{" "}
           <strong className="text-stone-900 dark:text-white font-bold">
             {getWorkflowStageLabel(status)}
           </strong>
         </span>
       </div>
 
-      <div className="grid grid-cols-5 gap-1.5 sm:gap-2 pt-1">
+      <div className="grid grid-cols-3 gap-x-1.5 gap-y-3 pt-1 sm:grid-cols-6 sm:gap-2">
         {ORDER_WORKFLOW_STAGES.map((st) => {
           const isDone = currentStep > st.step;
           const isCurrent = currentStep === st.step;
@@ -246,6 +261,9 @@ function OrderWorkflowStepper({ status }) {
 
 export default function Orders() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const createRequestId = useRef(null);
+  const handledOrderNavigationId = useRef(null);
   const { showSuccess, showDelete, showError, showWarning, confirm } = useNotification();
 
   // Active view tab: 'active' | 'today' | 'history' | 'archived'
@@ -313,11 +331,32 @@ export default function Orders() {
   // Create order modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [form, setForm] = useState(EMPTY_FORM);
+  const [targetDiningSession, setTargetDiningSession] = useState(null);
   const [cart, setCart] = useState([]);
   const [selectedMenuItem, setSelectedMenuItem] = useState("");
   const [itemQuantity, setItemQuantity] = useState(1);
   const [formError, setFormError] = useState("");
   const [formFieldErrors, setFormFieldErrors] = useState({});
+
+  const parsedGuestCount = Number(form.guest_count);
+  const guestCountIsValid = Number.isInteger(parsedGuestCount) && parsedGuestCount >= 1;
+  const eligibleTables = useMemo(
+    () => {
+      if (!guestCountIsValid) return [];
+      const fittingTables = tables.filter(
+        (table) => Number(table.seating_capacity ?? table.capacity) >= parsedGuestCount
+          && table.active_session_status !== "Bill Requested",
+      );
+      if (fittingTables.length === 0) return [];
+      const smallestFit = Math.min(
+        ...fittingTables.map((table) => Number(table.seating_capacity ?? table.capacity)),
+      );
+      return fittingTables.filter(
+        (table) => Number(table.seating_capacity ?? table.capacity) === smallestFit,
+      );
+    },
+    [tables, parsedGuestCount, guestCountIsValid],
+  );
 
   // Order details modal
   const [showDetailsModal, setShowDetailsModal] = useState(false);
@@ -325,18 +364,14 @@ export default function Orders() {
   const [quantityModal, setQuantityModal] = useState(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
   const [detailsError, setDetailsError] = useState("");
+  const [diningSession, setDiningSession] = useState(null);
+  const [sessionActionLoading, setSessionActionLoading] = useState(false);
 
   // Order modification
   const [instructionText, setInstructionText] = useState("");
   const [additionalItem, setAdditionalItem] = useState("");
   const [additionalQuantity, setAdditionalQuantity] = useState(1);
 
-  // Direct Payment Form inside Order Details
-  const [paymentMethod, setPaymentMethod] = useState("UPI");
-  const [paymentAmount, setPaymentAmount] = useState("");
-  const [paymentReference, setPaymentReference] = useState("");
-  const [paymentNotes, setPaymentNotes] = useState("");
-  const [paymentSubmitting, setPaymentSubmitting] = useState(false);
 
   // ==========================================
   // LOAD ORDERS DATA
@@ -453,6 +488,23 @@ export default function Orders() {
       loadRecentTodayOrders();
     }
   }, [loadOrders, loadRecentTodayOrders, activeTab]);
+
+  useEffect(() => {
+    const session = location.state?.diningSession;
+    if (!session?.id) return;
+    setTargetDiningSession(session);
+    setForm({
+      ...EMPTY_FORM,
+      customer_id: String(session.customer_id),
+      table_id: String(session.table_id),
+      guest_count: String(session.guest_count || 1),
+    });
+    setCart([]);
+    setFormError("");
+    setFormFieldErrors({});
+    setShowCreateModal(true);
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.pathname, location.state, navigate]);
 
   const refreshAllOrderData = useCallback(async () => {
     await loadOrders();
@@ -650,12 +702,21 @@ export default function Orders() {
     if (!action) return;
 
     if (action.type === "view_invoice") {
-      navigate("/invoices");
+      let invoiceId = order.invoice_id;
+      if (!invoiceId && order.dining_session_id) {
+        try {
+          invoiceId = (await getDiningSession(order.dining_session_id)).invoice_id;
+        } catch (error) {
+          showError(getErrorMessage(error), "Could Not Open Invoice");
+          return;
+        }
+      }
+      navigate("/invoices", { state: invoiceId ? { openInvoiceId: invoiceId } : null });
       return;
     }
 
     if (action.type === "open_payment") {
-      openOrderDetails(order, true);
+      navigate(`/orders/payment/${order.id}`);
       return;
     }
 
@@ -725,6 +786,8 @@ export default function Orders() {
   // ==========================================
 
   const openCreateModal = () => {
+    createRequestId.current = null;
+    setTargetDiningSession(null);
     setForm(EMPTY_FORM);
     setCart([]);
     setSelectedMenuItem("");
@@ -736,6 +799,8 @@ export default function Orders() {
 
   const closeCreateModal = () => {
     setShowCreateModal(false);
+    createRequestId.current = null;
+    setTargetDiningSession(null);
     setForm(EMPTY_FORM);
     setCart([]);
     setSelectedMenuItem("");
@@ -746,8 +811,18 @@ export default function Orders() {
 
   const handleFormChange = (e) => {
     const { name, value } = e.target;
-    setForm((prev) => ({ ...prev, [name]: value }));
-    setFormFieldErrors((previous) => ({ ...previous, [name]: "" }));
+    setForm((previous) => ({
+      ...previous,
+      [name]: value,
+      ...(["customer_id", "guest_count"].includes(name) && value !== previous[name]
+        ? { table_id: "" }
+        : {}),
+    }));
+    setFormFieldErrors((previous) => ({
+      ...previous,
+      [name]: "",
+      ...(["customer_id", "guest_count"].includes(name) ? { table_id: "" } : {}),
+    }));
   };
 
   const handleAddItemToCart = () => {
@@ -803,7 +878,13 @@ export default function Orders() {
     setFormError("");
     const nextFieldErrors = {};
     if (!form.customer_id) nextFieldErrors.customer_id = "Please select a customer.";
-    if (!form.table_id) nextFieldErrors.table_id = "Please select a dining table.";
+    if (!targetDiningSession && !guestCountIsValid) nextFieldErrors.guest_count = "Enter a valid number of guests.";
+    const selectedTable = tables.find((table) => String(table.id) === String(form.table_id));
+    if (!form.table_id) {
+      nextFieldErrors.table_id = "Please select a dining table.";
+    } else if (!targetDiningSession && selectedTable?.active_session_status === "Bill Requested") {
+      nextFieldErrors.table_id = "This table's bill has already been requested. Settle and close the session before starting another order.";
+    }
     if (cart.length === 0) nextFieldErrors.items = "Please add at least one menu item to the order.";
     setFormFieldErrors(nextFieldErrors);
     if (Object.keys(nextFieldErrors).length > 0) {
@@ -812,9 +893,13 @@ export default function Orders() {
 
     setSaving(true);
     try {
+      createRequestId.current ||= globalThis.crypto?.randomUUID?.() || `order-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const payload = {
         customer_id: parseInt(form.customer_id, 10),
         table_id: parseInt(form.table_id, 10),
+        guest_count: Math.max(1, parseInt(form.guest_count, 10) || 1),
+        client_request_id: createRequestId.current,
+        ...(targetDiningSession?.id ? { dining_session_id: targetDiningSession.id } : {}),
         special_instructions: form.special_instructions.trim() || null,
         items: cart.map((item) => ({
           menu_item_id: item.menu_item_id,
@@ -823,6 +908,7 @@ export default function Orders() {
       };
 
       const newOrder = await createOrder(payload);
+      createRequestId.current = null;
       showSuccess(
         `Order ${newOrder.order_number} created successfully.`,
         "Order Created"
@@ -840,39 +926,64 @@ export default function Orders() {
   // ORDER DETAILS & PAYMENT HANDLERS
   // ==========================================
 
-  const openOrderDetails = async (order) => {
+  const openOrderDetails = useCallback(async (order) => {
     setSelectedOrder(order);
     setShowDetailsModal(true);
     setDetailsLoading(true);
     setDetailsError("");
+    setDiningSession(null);
     setInstructionText(order.special_instructions || "");
-    setPaymentAmount("");
-    setPaymentReference("");
-    setPaymentNotes("");
 
     try {
       const fullOrder = await getOrderById(order.id);
       setSelectedOrder(fullOrder);
+      if (fullOrder.dining_session_id) {
+        const sessionData = await getDiningSession(fullOrder.dining_session_id);
+        setDiningSession(sessionData);
+      }
       setInstructionText(fullOrder.special_instructions || "");
-      const outstanding = Number(
-        fullOrder.outstanding_balance ?? fullOrder.total_amount ?? fullOrder.subtotal ?? 0
-      );
-      setPaymentAmount(outstanding > 0 ? String(outstanding) : "");
     } catch (error) {
       setDetailsError(getErrorMessage(error));
     } finally {
       setDetailsLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    const orderId = location.state?.openOrderId;
+    if (!orderId) {
+      handledOrderNavigationId.current = null;
+      return;
+    }
+    if (String(handledOrderNavigationId.current) === String(orderId)) return;
+    handledOrderNavigationId.current = orderId;
+    openOrderDetails({ id: orderId });
+    navigate(location.pathname, { replace: true, state: null });
+  }, [location.pathname, location.state, navigate, openOrderDetails]);
 
   const closeOrderDetails = () => {
     setShowDetailsModal(false);
     setSelectedOrder(null);
+    setDiningSession(null);
     setDetailsError("");
     setQuantityModal(null);
-    setPaymentAmount("");
-    setPaymentReference("");
-    setPaymentNotes("");
+  };
+
+  const openAnotherOrderForSession = (session) => {
+    closeOrderDetails();
+    setTargetDiningSession(session);
+    setForm({
+      ...EMPTY_FORM,
+      customer_id: String(session.customer_id),
+      table_id: String(session.table_id),
+      guest_count: String(session.guest_count || 1),
+    });
+    setCart([]);
+    setSelectedMenuItem("");
+    setItemQuantity(1);
+    setFormError("");
+    setFormFieldErrors({});
+    setShowCreateModal(true);
   };
 
   const refreshSelectedOrder = async () => {
@@ -881,12 +992,47 @@ export default function Orders() {
       const refreshed = await getOrderById(selectedOrder.id);
       setSelectedOrder(refreshed);
       setInstructionText(refreshed.special_instructions || "");
-      const outstanding = Number(
-        refreshed.outstanding_balance ?? refreshed.total_amount ?? refreshed.subtotal ?? 0
-      );
-      setPaymentAmount(outstanding > 0 ? String(outstanding) : "");
     } catch (error) {
       setDetailsError(getErrorMessage(error));
+    }
+  };
+
+  const handleCloseDiningSession = async () => {
+    if (!diningSession?.id) return;
+    setSessionActionLoading(true);
+    try {
+      await closeDiningSession(diningSession.id);
+      showSuccess("Dining session closed and table released.", "Session Closed");
+      closeOrderDetails();
+      await refreshAllOrderData();
+    } catch (error) {
+      showError(getErrorMessage(error), "Could Not Close Session");
+    } finally {
+      setSessionActionLoading(false);
+    }
+  };
+
+  const handleEndVisitWithoutOrdering = async () => {
+    if (!diningSession?.id) return;
+    const ok = await confirm({
+      title: "End Visit Without Ordering",
+      message: "This will end the dining visit and release the table. You can only do this after every order in the session has been cancelled.",
+      confirmText: "End Visit & Release Table",
+      cancelText: "Keep Session Open",
+      variant: "warning",
+    });
+    if (!ok) return;
+
+    setSessionActionLoading(true);
+    try {
+      await cancelDiningSession(diningSession.id);
+      showSuccess("Dining visit ended and the table is available again.", "Visit Ended");
+      closeOrderDetails();
+      await refreshAllOrderData();
+    } catch (error) {
+      showError(getErrorMessage(error), "Could Not End Visit");
+    } finally {
+      setSessionActionLoading(false);
     }
   };
 
@@ -991,63 +1137,6 @@ export default function Orders() {
     }
   };
 
-  // Submit Payment directly inside Order Details
-  const handleRecordPayment = async (e) => {
-    e.preventDefault();
-    if (!selectedOrder) return;
-
-    const amt = parseFloat(paymentAmount);
-    if (Number.isNaN(amt) || amt <= 0) {
-      showError("Please enter a valid payment amount greater than zero.", "Invalid Amount");
-      return;
-    }
-
-    const outstanding = Number(
-      selectedOrder.outstanding_balance ?? selectedOrder.total_amount ?? selectedOrder.subtotal ?? 0
-    );
-
-    if (amt > outstanding + 0.01) {
-      showError(
-        `Payment amount (₹${amt}) cannot exceed the outstanding balance (₹${outstanding.toFixed(2)}).`,
-        "Overpayment Blocked"
-      );
-      return;
-    }
-
-    setPaymentSubmitting(true);
-    try {
-      const payload = {
-        amount: amt,
-        payment_method: paymentMethod,
-        reference_number: paymentReference.trim() || null,
-        notes: paymentNotes.trim() || null,
-      };
-
-      const updated = await recordOrderPayment(selectedOrder.id, payload);
-      showSuccess(
-        amt >= outstanding - 0.01
-          ? `Full payment of ${formatCurrency(amt)} received. Order settled and completed!`
-          : `Partial payment of ${formatCurrency(amt)} recorded. Outstanding balance: ${formatCurrency(updated.outstanding_balance)}.`,
-        "Payment Processed"
-      );
-
-      setSelectedOrder(updated);
-      setPaymentReference("");
-      setPaymentNotes("");
-      const newOutstanding = Number(updated.outstanding_balance ?? 0);
-      setPaymentAmount(newOutstanding > 0 ? String(newOutstanding) : "");
-
-      // If fully settled and completed in active tab, auto-refresh and leave active list
-      if (updated.status === "Completed" && activeTab === "active") {
-        closeOrderDetails();
-      }
-      await refreshAllOrderData();
-    } catch (error) {
-      showError(getErrorMessage(error), "Payment Failed");
-    } finally {
-      setPaymentSubmitting(false);
-    }
-  };
 
   const isOrderEditable =
     selectedOrder && ["Pending", "Confirmed", "Ordered"].includes(selectedOrder.status);
@@ -1551,7 +1640,7 @@ export default function Orders() {
                 <th className="px-3 py-2.5">Summary</th>
                 <th className="px-3 py-2.5">Financials</th>
                 <th className="px-3 py-2.5">Payment</th>
-                <th className="px-3 py-2.5">Workflow Status</th>
+                <th className="px-3 py-2.5">Status</th>
                 <th className="px-3 py-2.5 text-center">Quick Action</th>
               </tr>
             </thead>
@@ -1585,7 +1674,7 @@ export default function Orders() {
 
                   const badgeInfo = getOrderStatusBadgeStyle(order.status);
                   const workflowLabel = getWorkflowStageLabel(order.status);
-                  const contextualAction = getContextualOrderAction(order);
+                  const contextualAction = getDisplayOrderAction(order);
                   const isActionLoading = actionLoadingId === order.id;
 
                   const totalVal = Number(order.total_amount ?? order.subtotal ?? 0);
@@ -1668,7 +1757,7 @@ export default function Orders() {
 
                       {/* Payment Status */}
                       <td className="px-3 py-2.5">
-                        {getPaymentBadge(order.payment_status, order.outstanding_balance)}
+                        {getPaymentBadge(order.payment_status, order.outstanding_balance, order.status)}
                       </td>
 
                       {/* Workflow Status Badge (Clean, No Duplicate Labels) */}
@@ -1813,7 +1902,7 @@ export default function Orders() {
                   <th className="px-3 py-2.5">Summary</th>
                   <th className="px-3 py-2.5">Amount</th>
                   <th className="px-3 py-2.5">Payment</th>
-                  <th className="px-3 py-2.5">Workflow Status</th>
+                  <th className="px-3 py-2.5">Status</th>
                   <th className="px-3 py-2.5">Order Time</th>
                   <th className="px-3 py-2.5 text-center">Actions</th>
                 </tr>
@@ -1836,7 +1925,7 @@ export default function Orders() {
                   </tr>
                 ) : (
                   recentTodayOrders.map((order) => {
-                    const contextualAction = getContextualOrderAction(order);
+                    const contextualAction = getDisplayOrderAction(order);
                     const isActionLoading = actionLoadingId === order.id;
                     const itemsSummary = (order.items || [])
                       .map((item) => `${item.quantity}x ${item.item_name}`)
@@ -1886,7 +1975,7 @@ export default function Orders() {
                           {formatCurrency(totalVal)}
                         </td>
                         <td className="px-3 py-2.5">
-                          {getPaymentBadge(order.payment_status, order.outstanding_balance)}
+                          {getPaymentBadge(order.payment_status, order.outstanding_balance, order.status)}
                         </td>
                         <td className="px-3 py-2.5">
                           <span
@@ -1948,7 +2037,7 @@ export default function Orders() {
           </div>
 
           {/* PAGINATION */}
-          {recentTodayTotalPages > 1 && (
+          {recentTodayTotal > 0 && (
             <div className="border-t border-stone-200 dark:border-stone-800 p-3">
               <Pagination
                 currentPage={recentTodayPage}
@@ -2158,8 +2247,8 @@ export default function Orders() {
               </div>
             )}
 
-            {/* CUSTOMER AND TABLE */}
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {/* CUSTOMER, GUEST COUNT, THEN TABLE */}
+            <div className="space-y-3">
               <div>
                 <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-stone-700 dark:text-stone-300">
                   Customer <span className="text-red-500">*</span>
@@ -2169,6 +2258,7 @@ export default function Orders() {
                   value={form.customer_id}
                   onChange={handleFormChange}
                   required
+                  disabled={Boolean(targetDiningSession)}
                   aria-invalid={Boolean(formFieldErrors.customer_id)}
                   className={`w-full rounded-lg border bg-white dark:bg-[#151D29] px-3 py-1.5 text-sm text-stone-900 dark:text-white outline-none transition focus:ring-2 focus:ring-[#F59E0B]/30 ${formFieldErrors.customer_id ? "border-red-500 focus:border-red-500" : "border-stone-300 dark:border-stone-700 focus:border-[#F59E0B]"}`}
                 >
@@ -2182,6 +2272,26 @@ export default function Orders() {
                 {formFieldErrors.customer_id && <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{formFieldErrors.customer_id}</p>}
               </div>
 
+              <div className="max-w-xs">
+                <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-stone-700 dark:text-stone-300">
+                  Guests at table <span className="text-red-500">*</span>
+                </label>
+                <input
+                  type="number"
+                  name="guest_count"
+                  min="1"
+                  step="1"
+                  required
+                  value={form.guest_count}
+                  onChange={handleFormChange}
+                  disabled={Boolean(targetDiningSession) || !form.customer_id}
+                  aria-invalid={Boolean(formFieldErrors.guest_count)}
+                  aria-describedby={formFieldErrors.guest_count ? "guest-count-error" : undefined}
+                  className={`w-full rounded-lg border bg-white dark:bg-[#151D29] px-3 py-1.5 text-sm ${formFieldErrors.guest_count ? "border-red-500" : "border-stone-300 dark:border-stone-700"}`}
+                />
+                {formFieldErrors.guest_count && <p id="guest-count-error" className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{formFieldErrors.guest_count}</p>}
+              </div>
+
               <div>
                 <label className="mb-1 block text-xs font-bold uppercase tracking-wider text-stone-700 dark:text-stone-300">
                   Dining Table <span className="text-red-500">*</span>
@@ -2191,19 +2301,29 @@ export default function Orders() {
                   value={form.table_id}
                   onChange={handleFormChange}
                   required
+                  disabled={Boolean(targetDiningSession) || !form.customer_id || !guestCountIsValid || (!targetDiningSession && eligibleTables.length === 0)}
                   aria-invalid={Boolean(formFieldErrors.table_id)}
                   className={`w-full rounded-lg border bg-white dark:bg-[#151D29] px-3 py-1.5 text-sm text-stone-900 dark:text-white outline-none transition focus:ring-2 focus:ring-[#F59E0B]/30 ${formFieldErrors.table_id ? "border-red-500 focus:border-red-500" : "border-stone-300 dark:border-stone-700 focus:border-[#F59E0B]"}`}
                 >
                   <option value="">Select dining table</option>
-                  {tables.map((t) => (
+                  {(targetDiningSession ? tables : eligibleTables).map((t) => (
                     <option key={t.id} value={t.id}>
                       Table {t.table_number} ({t.seating_capacity} seats) — {t.status}
                     </option>
                   ))}
                 </select>
                 {formFieldErrors.table_id && <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{formFieldErrors.table_id}</p>}
+                {!targetDiningSession && form.customer_id && guestCountIsValid && eligibleTables.length === 0 && (
+                  <p className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    {tables.some((table) => Number(table.seating_capacity ?? table.capacity) >= parsedGuestCount && table.active_session_status === "Bill Requested")
+                      ? "A suitable table has already requested its bill. Settle and close that dining session before placing another order at the table."
+                      : `No active table has enough seats for ${parsedGuestCount} guest(s).`}
+                  </p>
+                )}
               </div>
             </div>
+
+            {targetDiningSession && <p className="rounded-lg bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">Adding this order to session {targetDiningSession.session_reference}. Customer and table are locked to the active session.</p>}
 
             {/* SPECIAL INSTRUCTIONS */}
             <div>
@@ -2359,6 +2479,33 @@ export default function Orders() {
               {/* 5-STAGE WORKFLOW STEPPER */}
               <OrderWorkflowStepper status={selectedOrder.status} />
 
+              {diningSession && (
+                <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 dark:border-amber-900/60 dark:bg-amber-950/20">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">Dining Session · {diningSession.status}</p>
+                      <h3 className="mt-1 text-sm font-bold text-stone-900 dark:text-white">{diningSession.session_reference}</h3>
+                      <p className="mt-1 text-xs text-stone-600 dark:text-stone-400">{diningSession.guest_count} guest(s) · {diningSession.total_orders} order(s) · Session subtotal {formatCurrency(diningSession.session_subtotal)}</p>
+                    </div>
+                    {diningSession.status === "Open" && (
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" onClick={() => openAnotherOrderForSession(diningSession)} className="rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-stone-950">Place Another Order</button>
+                        {(diningSession.orders || []).every((order) => order.status === "Cancelled") && (
+                          <button type="button" disabled={sessionActionLoading} onClick={handleEndVisitWithoutOrdering} className="rounded-lg border border-stone-300 bg-white px-3 py-2 text-xs font-bold text-stone-700 disabled:opacity-50 dark:border-stone-700 dark:bg-[#151D29] dark:text-stone-200">End Visit Without Ordering</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {(diningSession.orders || []).map((order) => <div key={order.id} className="flex items-center justify-between rounded-lg bg-white px-3 py-2 text-xs dark:bg-[#151D29]"><span className="font-semibold text-stone-800 dark:text-stone-200">{order.order_number}</span><span className="text-stone-500">{order.status} · {order.items_count} item(s)</span></div>)}
+                  </div>
+                  {!diningSession.invoice_id && diningSession.status === "Open" && !(diningSession.orders || []).some((order) => order.status !== "Cancelled") && (
+                    <p className="mt-3 border-t border-amber-200 pt-3 text-xs text-stone-600 dark:border-amber-900/60 dark:text-stone-400">There are no active orders to bill. Place another order or end the visit without ordering.</p>
+                  )}
+                  {diningSession.invoice_id && <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-amber-200 pt-3 text-xs dark:border-amber-900/60"><span className="font-semibold text-stone-700 dark:text-stone-300">Invoice {diningSession.invoice_number} · {diningSession.payment_status || "Pending"} · {formatCurrency(diningSession.invoice_total)}</span><div className="flex gap-2"><button type="button" onClick={() => navigate("/invoices", { state: { openInvoiceId: diningSession.invoice_id } })} className="rounded-lg border border-stone-300 px-3 py-1.5 font-semibold dark:border-stone-700">Open Invoice</button>{diningSession.status !== "Closed" && <button type="button" disabled={sessionActionLoading || diningSession.payment_status !== "Paid"} onClick={handleCloseDiningSession} className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white disabled:opacity-50">Close Session & Release Table</button>}</div></div>}
+                </section>
+              )}
+
               {/* CONTEXTUAL ACTION BANNER (NO DROPDOWN REQUIRED) */}
               <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-white dark:bg-[#151D29] p-4 shadow-2xs">
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
@@ -2373,29 +2520,29 @@ export default function Orders() {
 
                   <div className="flex flex-wrap items-center gap-2">
                     {/* Primary Direct Action */}
-                    {getContextualOrderAction(selectedOrder) ? (
+                    {getDisplayOrderAction(selectedOrder) ? (
                       <button
                         type="button"
                         onClick={() => handleDirectAction(selectedOrder)}
                         disabled={saving}
                         className={`inline-flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-bold transition cursor-pointer ${
-                          getContextualOrderAction(selectedOrder).actionKey === "view_invoice"
+                          getDisplayOrderAction(selectedOrder).actionKey === "view_invoice"
                             ? "border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#101722] text-stone-800 dark:text-stone-200 hover:bg-stone-50"
-                            : getContextualOrderAction(selectedOrder).actionKey === "complete"
+                            : getDisplayOrderAction(selectedOrder).actionKey === "complete"
                             ? "bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs"
                             : "bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] text-[#0D1420] shadow-xs"
                         }`}
                       >
                         {saving ? (
                           <RefreshCw size={16} className="animate-spin" />
-                        ) : getContextualOrderAction(selectedOrder).actionKey === "view_invoice" ? (
+                        ) : getDisplayOrderAction(selectedOrder).actionKey === "view_invoice" ? (
                           <FileText size={16} />
-                        ) : getContextualOrderAction(selectedOrder).actionKey === "collect_payment" ? (
+                        ) : getDisplayOrderAction(selectedOrder).actionKey === "create_payment" ? (
                           <CreditCard size={16} />
                         ) : (
                           <ArrowRight size={16} />
                         )}
-                        <span>{getContextualOrderAction(selectedOrder).label}</span>
+                        <span>{getDisplayOrderAction(selectedOrder).label}</span>
                       </button>
                     ) : null}
 
@@ -2415,13 +2562,13 @@ export default function Orders() {
                 </div>
               </div>
 
-              {/* FINANCIAL OVERVIEW & DIRECT PAYMENT COLLECTION */}
+              {/* PAYMENT SUMMARY */}
               <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/70 dark:bg-[#101722] p-4">
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-[11px] font-bold uppercase tracking-wider text-stone-500 dark:text-stone-400">
                     Financial Summary & Settlement
                   </span>
-                  <div>{getPaymentBadge(selectedOrder.payment_status, selectedOrder.outstanding_balance)}</div>
+                  <div>{getPaymentBadge(selectedOrder.payment_status, selectedOrder.outstanding_balance, selectedOrder.status)}</div>
                 </div>
 
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-5 text-sm border-b border-stone-200 dark:border-stone-800 pb-3">
@@ -2462,86 +2609,6 @@ export default function Orders() {
                     </p>
                   </div>
                 </div>
-
-                {/* DIRECT PAYMENT FORM (Visible when order is Served and has outstanding balance) */}
-                {selectedOrder.status === "Served" &&
-                  Number(selectedOrder.outstanding_balance ?? selectedOrder.total_amount ?? 1) > 0 && (
-                    <form onSubmit={handleRecordPayment} className="mt-4 space-y-3">
-                      <div className="flex items-center gap-2">
-                        <CreditCard size={16} className="text-[#F59E0B]" />
-                        <h4 className="text-xs font-bold uppercase tracking-wider text-stone-800 dark:text-stone-200">
-                          Collect Payment
-                        </h4>
-                      </div>
-
-                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-4">
-                        {/* Payment Method */}
-                        <div>
-                          <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-400 mb-1">
-                            Method
-                          </label>
-                          <select
-                            value={paymentMethod}
-                            onChange={(e) => setPaymentMethod(e.target.value)}
-                            className="w-full rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#151D29] px-2.5 py-1.5 text-xs text-stone-900 dark:text-white outline-none focus:border-[#F59E0B]"
-                          >
-                            {PAYMENT_METHODS.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        {/* Amount */}
-                        <div>
-                          <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-400 mb-1">
-                            Amount (₹)
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="1"
-                            value={paymentAmount}
-                            onChange={(e) => setPaymentAmount(e.target.value)}
-                            placeholder="Amount"
-                            required
-                            className="w-full rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#151D29] px-2.5 py-1.5 text-xs font-semibold text-stone-900 dark:text-white outline-none focus:border-[#F59E0B]"
-                          />
-                        </div>
-
-                        {/* Reference Number */}
-                        <div>
-                          <label className="block text-[11px] font-semibold text-stone-600 dark:text-stone-400 mb-1">
-                            Reference / UTR #
-                          </label>
-                          <input
-                            type="text"
-                            value={paymentReference}
-                            onChange={(e) => setPaymentReference(e.target.value)}
-                            placeholder="UPI / Auth code"
-                            className="w-full rounded-lg border border-stone-300 dark:border-stone-700 bg-white dark:bg-[#151D29] px-2.5 py-1.5 text-xs text-stone-900 dark:text-white outline-none focus:border-[#F59E0B]"
-                          />
-                        </div>
-
-                        {/* Submit Button */}
-                        <div className="flex items-end">
-                          <button
-                            type="submit"
-                            disabled={paymentSubmitting}
-                            className="w-full inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] px-3 py-1.5 text-xs font-bold text-[#0D1420] hover:opacity-95 disabled:opacity-50 transition cursor-pointer shadow-xs min-h-[34px]"
-                          >
-                            {paymentSubmitting ? (
-                              <RefreshCw size={13} className="animate-spin" />
-                            ) : (
-                              <CheckCircle2 size={13} />
-                            )}
-                            <span>{paymentSubmitting ? "Processing..." : "Record Payment"}</span>
-                          </button>
-                        </div>
-                      </div>
-                    </form>
-                  )}
 
                 {/* RECORDED PAYMENTS AUDIT LIST */}
                 {selectedOrder.payments && selectedOrder.payments.length > 0 && (

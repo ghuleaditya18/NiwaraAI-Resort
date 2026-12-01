@@ -42,6 +42,7 @@ const restaurantMenuItems = [
   { name: "Customers", path: "/customers", icon: Users },
   { name: "Staff Management", path: "/staff", icon: UserCog },
   { name: "Invoices", path: "/invoices", icon: FileText },
+  { name: "Reports", path: "/reports", icon: BarChart3 },
   { name: "Settings", path: "/settings", icon: Settings },
 ];
 
@@ -52,6 +53,7 @@ const spaMenuItems = [
   { name: "Customers", path: "/spa/customers", icon: Users },
   { name: "Therapist Management", path: "/spa/staff", icon: UserCog },
   { name: "Invoices", path: "/spa/invoices", icon: FileText },
+  { name: "Reports", path: "/spa/reports", icon: BarChart3 },
   { name: "Settings", path: "/settings", icon: Settings },
 ];
 
@@ -333,6 +335,12 @@ function Sidebar({
   onClose,
   collapsed = false,
   onToggleCollapse,
+  sidebarWidth = 240,
+  isResizing = false,
+  onResizeStart,
+  onResizeMove,
+  onResizeEnd,
+  onResizeKeyDown,
 }) {
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -465,9 +473,9 @@ function Sidebar({
 
       {/* Desktop Sidebar (Collapsible) */}
       <aside
-        className={`sticky top-0 hidden h-screen shrink-0 flex-col bg-[#101722] text-white transition-all duration-300 ease-in-out lg:flex overflow-x-hidden border-r border-[#1E293B]/50 ${
-          collapsed ? "w-[72px]" : "w-[240px]"
-        }`}
+        id="main-navigation-sidebar"
+        style={{ width: collapsed ? 72 : sidebarWidth, flexBasis: collapsed ? 72 : sidebarWidth }}
+        className={`sticky top-0 hidden h-screen shrink-0 flex-col bg-[#101722] text-white ${isResizing ? "transition-none" : "transition-all duration-300 ease-in-out"} lg:flex overflow-x-hidden border-r border-[#1E293B]/50 relative`}
       >
         {/* Branding & Hamburger Header */}
         {collapsed ? (
@@ -538,6 +546,26 @@ function Sidebar({
             onLogout={handleLogout}
           />
         </div>
+
+        {!collapsed && (
+          <div
+            role="separator"
+            aria-label="Resize sidebar"
+            aria-orientation="vertical"
+            aria-valuemin={180}
+            aria-valuemax={360}
+            aria-valuenow={sidebarWidth}
+            tabIndex={0}
+            title="Drag to adjust sidebar width. Use arrow keys for small adjustments."
+            onPointerDown={onResizeStart}
+            onPointerMove={onResizeMove}
+            onPointerUp={onResizeEnd}
+            onPointerCancel={onResizeEnd}
+            onLostPointerCapture={onResizeEnd}
+            onKeyDown={onResizeKeyDown}
+            className="absolute right-0 top-0 z-20 h-full w-1.5 touch-none cursor-col-resize bg-transparent transition-colors hover:bg-amber-400/50 focus-visible:bg-amber-400/70 focus-visible:outline-none active:bg-amber-400/80"
+          />
+        )}
       </aside>
     </>
   );

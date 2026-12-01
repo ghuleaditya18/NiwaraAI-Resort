@@ -1,5 +1,5 @@
 /**
- * Media and uploaded file URL resolver for DineFlow.
+ * Media and uploaded file URL resolver for NiwaraAI.
  * Prepends backend API origin to relative paths (e.g. /uploads/profiles/...).
  */
 const API_ORIGIN =

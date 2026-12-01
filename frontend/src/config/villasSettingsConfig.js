@@ -8,7 +8,7 @@
  */
 
 export const VILLAS_ABOUT_CONFIG = {
-  applicationName: "NewaraAI",
+  applicationName: "NiwaraAI",
   version: "1.0.0",
   modules: "Restaurant Management, Spa & Wellness Management, Villas & Units Management",
   timezone: "Asia/Kolkata (IST)",
@@ -16,7 +16,7 @@ export const VILLAS_ABOUT_CONFIG = {
   bookingLifecycle: "Reserved -> Confirmed -> Checked In -> Checked Out",
   alternateStatuses: "Cancelled, No Show",
   loginRoute: "/login/villas",
-  copyright: "© 2026 NewaraAI Hospitality Platform",
+  copyright: "© 2026 NiwaraAI Hospitality Platform",
 };
 
 export const VILLAS_HELP_SECTIONS = [

@@ -40,7 +40,24 @@ function getKolkataDateTimeKey(date = new Date()) {
   return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}:${values.second}`;
 }
 
+function getKolkataTomorrowDate() {
+  const today = getKolkataDateTimeKey().slice(0, 10);
+  const date = new Date(`${today}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 1);
+  return date.toISOString().slice(0, 10);
+}
+
+function formatKolkataTime(dateTime) {
+  if (!dateTime) return "";
+  return new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(new Date(dateTime));
+}
+
 function canCompleteSession(booking, now) {
+  if (booking?.actual_end_at) return now >= new Date(booking.actual_end_at);
   if (!booking?.booking_date || !booking?.end_time) return false;
   const endTime = String(booking.end_time).slice(0, 8);
   const normalizedEndTime = endTime.length === 5 ? `${endTime}:00` : endTime;
@@ -56,6 +73,9 @@ export default function SpaBookings() {
   const [customers, setCustomers] = useState([]);
   const [therapists, setTherapists] = useState([]);
   const [availableServices, setAvailableServices] = useState([]);
+  const [treatmentSlots, setTreatmentSlots] = useState({});
+  const [treatmentSlotLoading, setTreatmentSlotLoading] = useState({});
+  const [treatmentSlotErrors, setTreatmentSlotErrors] = useState({});
   const [serviceDropdownOpen, setServiceDropdownOpen] = useState(false);
   const serviceDropdownRef = useRef(null);
   const [loading, setLoading] = useState(true);
@@ -74,18 +94,12 @@ export default function SpaBookings() {
     customer_id: "",
     new_customer: { full_name: "", phone: "", email: "", notes: "" },
     staff_id: "",
-    booking_date: new Date().toISOString().split("T")[0],
+    booking_date: getKolkataTomorrowDate(),
     start_time: "",
     selected_services: [], // [{ service_id, quantity }]
     notes: "",
   });
-
-  // Available Slots state for New Booking
-  const [availableSlots, setAvailableSlots] = useState([]);
-  const [loadingSlots, setLoadingSlots] = useState(false);
-  const [slotsError, setSlotsError] = useState("");
-
-  // Reschedule Modal
+  // Reschedule state is declared before the memo that derives eligible therapists.
   const [rescheduleModalOpen, setRescheduleModalOpen] = useState(false);
   const [selectedBookingForReschedule, setSelectedBookingForReschedule] = useState(null);
   const [rescheduleForm, setRescheduleForm] = useState({
@@ -96,6 +110,31 @@ export default function SpaBookings() {
   const [rescheduleSlots, setRescheduleSlots] = useState([]);
   const [loadingRescheduleSlots, setLoadingRescheduleSlots] = useState(false);
   const [rescheduleSlotsError, setRescheduleSlotsError] = useState("");
+
+  const therapistsForService = (serviceId) => {
+    const service = availableServices.find((item) => Number(item.id) === Number(serviceId));
+    if (!service) return [];
+    return therapists.filter((therapist) =>
+      (therapist.category_ids || []).map(Number).includes(Number(service.category_id)),
+    );
+  };
+
+  const rescheduleEligibleTherapists = useMemo(() => {
+    const requiredCategoryIds = [
+      ...new Set(
+        (selectedBookingForReschedule?.booking_services || [])
+          .map((service) => Number(service.category_id))
+          .filter(Number.isFinite),
+      ),
+    ];
+    if (requiredCategoryIds.length === 0) return [];
+    return therapists.filter((therapist) => {
+      const therapistCategoryIds = (therapist.category_ids || []).map(Number);
+      return requiredCategoryIds.every((categoryId) => therapistCategoryIds.includes(categoryId));
+    });
+  }, [selectedBookingForReschedule, therapists]);
+
+  // Each selected treatment loads availability for its assigned therapist.
 
   // Details Modal
   const [detailsModalOpen, setDetailsModalOpen] = useState(false);
@@ -174,72 +213,108 @@ export default function SpaBookings() {
     }
   }, [searchParams, bookings]);
 
-  // Live calculation of booking duration & end time & price in creation form
+  // Live calculation of treatment duration, bundle discount, and appointment window.
   const computedBookingStats = useMemo(() => {
     let totalMinutes = 0;
-    let estimatedPrice = 0;
+    let subtotal = 0;
+    const scheduledEnds = [];
+    const scheduledStarts = [];
 
     for (const item of bookingForm.selected_services) {
       const svc = availableServices.find((s) => s.id === Number(item.service_id));
       if (svc) {
         const qty = Number(item.quantity || 1);
         totalMinutes += svc.duration_minutes * qty;
-        estimatedPrice += Number(svc.price) * qty;
+        subtotal += Number(svc.price) * qty;
+        if (item.start_time) {
+          const startMinutes = Number(item.start_time.slice(0, 2)) * 60 + Number(item.start_time.slice(3, 5));
+          scheduledStarts.push(startMinutes);
+          scheduledEnds.push(startMinutes + svc.duration_minutes * qty);
+        }
       }
     }
+    const discountRate = bookingForm.selected_services.length === 2 ? 0.1 : bookingForm.selected_services.length === 3 ? 0.2 : 0;
+    const discountAmount = Math.round(subtotal * discountRate * 100) / 100;
+    const minuteTime = (minutes) => `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+    const startTime = scheduledStarts.length ? minuteTime(Math.min(...scheduledStarts)) : "";
+    const endTimeStr = scheduledEnds.length ? minuteTime(Math.max(...scheduledEnds)) : "--:--";
 
-    let endTimeStr = "--:--";
-    if (bookingForm.start_time && totalMinutes > 0) {
-      const [h, m] = bookingForm.start_time.split(":").map(Number);
-      const startSec = (h || 0) * 3600 + (m || 0) * 60;
-      const endSec = startSec + totalMinutes * 60;
-      const endH = Math.floor(endSec / 3600) % 24;
-      const endM = Math.floor((endSec % 3600) / 60);
-      endTimeStr = `${String(endH).padStart(2, "0")}:${String(endM).padStart(2, "0")}`;
-    }
+    return {
+      totalMinutes,
+      subtotal,
+      discountRate,
+      discountAmount,
+      estimatedPrice: subtotal - discountAmount,
+      startTime,
+      endTimeStr,
+    };
+  }, [bookingForm.selected_services, availableServices]);
 
-    return { totalMinutes, estimatedPrice, endTimeStr };
-  }, [bookingForm.selected_services, bookingForm.start_time, availableServices]);
-
-  // Fetch available slots for New Booking modal
-  const fetchNewBookingSlots = useCallback(async () => {
-    if (
-      !bookingForm.staff_id ||
-      !bookingForm.booking_date ||
-      bookingForm.selected_services.length === 0
-    ) {
-      setAvailableSlots([]);
-      setSlotsError("");
-      return;
-    }
-
-    setLoadingSlots(true);
-    setSlotsError("");
-    try {
-      const sIds = bookingForm.selected_services.map((s) => s.service_id).join(",");
-      const res = await spaApi.getAvailableSlots({
-        staff_id: bookingForm.staff_id,
-        booking_date: bookingForm.booking_date,
-        service_ids: sIds,
-      });
-      const slots = res.data.slots || [];
-      setAvailableSlots(slots);
-      if (bookingForm.start_time && !slots.some((s) => s.start_time === bookingForm.start_time)) {
-        setBookingForm((prev) => ({ ...prev, start_time: "" }));
-      }
-    } catch (err) {
-      setAvailableSlots([]);
-      setSlotsError(err?.response?.data?.detail || "Failed to load available slots.");
-    } finally {
-      setLoadingSlots(false);
-    }
-  }, [bookingForm.staff_id, bookingForm.booking_date, bookingForm.selected_services, bookingForm.start_time]);
-
+  // Load availability for each selected treatment and its chosen therapist.
+  const treatmentAvailabilityKey = bookingForm.selected_services
+    .map((item) => `${item.service_id}:${item.staff_id || ""}`)
+    .join("|");
+  const assignedTreatmentSlots = useMemo(
+    () => treatmentAvailabilityKey
+      .split("|")
+      .filter(Boolean)
+      .map((entry) => {
+        const [serviceId, staffId] = entry.split(":");
+        return { service_id: Number(serviceId), staff_id: Number(staffId) };
+      })
+      .filter((item) => item.staff_id),
+    [treatmentAvailabilityKey],
+  );
   useEffect(() => {
-    if (createModalOpen) {
-      fetchNewBookingSlots();
+    if (!createModalOpen || !bookingForm.booking_date) {
+      setTreatmentSlots({});
+      setTreatmentSlotLoading({});
+      return undefined;
     }
-  }, [createModalOpen, fetchNewBookingSlots]);
+    let cancelled = false;
+    const assigned = assignedTreatmentSlots;
+    const loadingState = Object.fromEntries(assigned.map((item) => [item.service_id, true]));
+    setTreatmentSlotLoading(loadingState);
+    setTreatmentSlotErrors({});
+    Promise.all(assigned.map(async (item) => {
+      try {
+        const response = await spaApi.getAvailableSlots({
+          staff_id: item.staff_id,
+          booking_date: bookingForm.booking_date,
+          service_ids: item.service_id,
+        });
+        return [item.service_id, response.data.slots || [], ""];
+      } catch (error) {
+        return [item.service_id, [], error?.response?.data?.detail || "Could not load treatment slots."];
+      }
+    })).then((results) => {
+      if (cancelled) return;
+      setTreatmentSlots(Object.fromEntries(results.map(([id, slots]) => [id, slots])));
+      setTreatmentSlotErrors(Object.fromEntries(results.filter(([, , error]) => error).map(([id, , error]) => [id, error])));
+      setTreatmentSlotLoading({});
+    });
+    return () => { cancelled = true; };
+  }, [createModalOpen, bookingForm.booking_date, assignedTreatmentSlots]);
+
+  const getTreatmentSlotOptions = (selectedItem) => {
+    const service = availableServices.find((item) => Number(item.id) === Number(selectedItem.service_id));
+    if (!service) return [];
+    return (treatmentSlots[selectedItem.service_id] || []).filter((candidate) => {
+      const candidateStart = Number(candidate.start_time.slice(0, 2)) * 60 + Number(candidate.start_time.slice(3, 5));
+      const candidateEnd = candidateStart + Number(service.duration_minutes) * Number(selectedItem.quantity || 1);
+      return !bookingForm.selected_services.some((other) => {
+        if (Number(other.service_id) === Number(selectedItem.service_id) || !other.staff_id || !other.start_time) return false;
+        const otherService = availableServices.find((item) => Number(item.id) === Number(other.service_id));
+        if (!otherService) return false;
+        const otherStart = Number(other.start_time.slice(0, 2)) * 60 + Number(other.start_time.slice(3, 5));
+        const otherEnd = otherStart + Number(otherService.duration_minutes) * Number(other.quantity || 1);
+        const guestOverlap = candidateStart < otherEnd && candidateEnd > otherStart;
+        const therapistOverlap = Number(other.staff_id) === Number(selectedItem.staff_id)
+          && candidateStart < otherEnd + 15 && candidateEnd + 15 > otherStart;
+        return guestOverlap || therapistOverlap;
+      });
+    });
+  };
 
   // Fetch available slots for Reschedule modal
   const fetchRescheduleSlots = useCallback(async () => {
@@ -287,19 +362,26 @@ export default function SpaBookings() {
       showWarning("Please select at least one treatment service.", "Missing Treatment");
       return;
     }
-    if (!bookingForm.start_time) {
-      showWarning("Please select an available appointment time slot.", "Select Slot");
+    if (bookingForm.selected_services.length > 3) {
+      showWarning("A booking can include a maximum of three treatments.", "Treatment Limit");
+      return;
+    }
+    if (bookingForm.selected_services.some((item) => !item.staff_id || !item.start_time)) {
+      showWarning("Assign a therapist and available time slot to every selected treatment.", "Treatment Schedule Incomplete");
       return;
     }
 
     try {
+      const firstTreatment = bookingForm.selected_services[0];
       const payload = {
-        staff_id: Number(bookingForm.staff_id),
+        staff_id: Number(firstTreatment.staff_id),
         booking_date: bookingForm.booking_date,
-        start_time: bookingForm.start_time,
+        start_time: computedBookingStats.startTime,
         service_items: bookingForm.selected_services.map((s) => ({
           service_id: Number(s.service_id),
           quantity: Number(s.quantity || 1),
+          staff_id: Number(s.staff_id),
+          start_time: s.start_time,
         })),
         notes: bookingForm.notes?.trim() || null,
       };
@@ -322,7 +404,7 @@ export default function SpaBookings() {
         customer_id: "",
         new_customer: { full_name: "", phone: "", email: "", notes: "" },
         staff_id: "",
-        booking_date: new Date().toISOString().split("T")[0],
+        booking_date: getKolkataTomorrowDate(),
         start_time: "",
         selected_services: [],
         notes: "",
@@ -333,30 +415,44 @@ export default function SpaBookings() {
     } catch (err) {
       const msg = err?.response?.data?.detail || "Failed to create booking.";
       showError(msg, "Booking Failed");
-      if (err?.response?.status === 409) {
-        fetchNewBookingSlots();
-      }
     }
   };
 
   // Three-Stage Status transitions: Booked -> In Progress -> Completed
   const handleTransitionStatus = async (bookingId, targetStatus, promptMsg) => {
+    const booking = bookings.find((item) => item.id === bookingId);
+    const isStart = targetStatus === "In Progress";
+    const now = new Date();
+    const todayKey = getKolkataDateTimeKey(now).slice(0, 10);
+    if (isStart && booking && booking.booking_date !== todayKey) {
+      showWarning(
+        booking.booking_date > todayKey
+          ? `Therapy can start on its scheduled date, ${booking.booking_date}.`
+          : "A past appointment cannot be started as an active therapy session.",
+        "Scheduled Date Required",
+      );
+      return;
+    }
+    const isEarlyStart = Boolean(
+      isStart && booking &&
+      getKolkataDateTimeKey(now) < `${booking.booking_date}T${String(booking.start_time).slice(0, 5)}:00`,
+    );
     if (targetStatus === "Completed") {
-      const booking = bookings.find((item) => item.id === bookingId);
       if (booking && !canCompleteSession(booking, new Date())) {
         showWarning(
-          `Therapy has not ended yet. You can complete this session after ${formatTime12Hour(booking.end_time)} on ${booking.booking_date}.`,
+          `Therapy has not ended yet. You can complete this session after ${booking.actual_end_at ? formatKolkataTime(booking.actual_end_at) : formatTime12Hour(booking.end_time)} on ${booking.booking_date}.`,
           "Session In Progress"
         );
         return;
       }
     }
     if (promptMsg) {
-      const isStart = targetStatus === "In Progress";
       const isComplete = targetStatus === "Completed";
       const confirmed = await confirm({
         title: isStart ? "Start Therapy Session" : isComplete ? "Complete Therapy Session" : "Confirm Status Transition",
-        message: promptMsg,
+        message: isEarlyStart
+          ? `This appointment is scheduled for ${formatTime12Hour(booking.start_time)}. Confirm that the assigned therapist has approved starting early and their previous session is clear. The actual start time will be recorded, and the treatment duration will run from that time.`
+          : promptMsg,
         confirmText: isStart ? "Start Therapy" : isComplete ? "Complete Session" : "Confirm",
         cancelText: "Cancel",
         variant: "primary",
@@ -367,12 +463,18 @@ export default function SpaBookings() {
       setUpdatingStatusId(bookingId);
       const note =
         targetStatus === "In Progress"
-          ? "Customer checked in; therapy session started."
+          ? isEarlyStart
+            ? "Therapist approved early start; actual therapy start time recorded."
+            : "Customer checked in; actual therapy start time recorded."
           : targetStatus === "Completed"
           ? "Therapy session completed."
           : `Transitioned to ${targetStatus}.`;
 
-      await spaApi.updateBookingStatus(bookingId, { status: targetStatus, note });
+      await spaApi.updateBookingStatus(bookingId, {
+        status: targetStatus,
+        note,
+        early_start_approved: isEarlyStart,
+      });
       showSuccess(
         targetStatus === "In Progress"
           ? "Therapy session started. Status is now In Progress."
@@ -461,7 +563,8 @@ export default function SpaBookings() {
   };
 
   // Tab Filtering
-  const todayStr = new Date().toISOString().split("T")[0];
+  const todayStr = getKolkataDateTimeKey().slice(0, 10);
+  const tomorrowStr = getKolkataTomorrowDate();
   const filteredBookings = bookings.filter((b) => {
     // Tab filter
     if (activeTab === "today" && b.booking_date !== todayStr) return false;
@@ -498,10 +601,10 @@ export default function SpaBookings() {
                 customer_mode: "existing",
                 customer_id: customers[0]?.id || "",
                 new_customer: { full_name: "", phone: "", email: "", notes: "" },
-                staff_id: therapists[0]?.id || "",
-                booking_date: todayStr,
+                staff_id: "",
+                booking_date: tomorrowStr,
                 start_time: "",
-                selected_services: availableServices[0] ? [{ service_id: availableServices[0].id, quantity: 1 }] : [],
+                selected_services: [],
                 notes: "",
               });
               setCreateModalOpen(true);
@@ -624,21 +727,36 @@ export default function SpaBookings() {
                       <div className="text-xs text-stone-400">{b.customer_phone}</div>
                     </td>
                     <td className="py-2.5 px-3 font-medium text-stone-800 dark:text-stone-200">
-                      {b.therapist_name}
+                      <div className="space-y-1">
+                        {(b.booking_services || []).map((service) => (
+                          <div key={service.id} className="text-xs whitespace-nowrap">{service.therapist_name || b.therapist_name}</div>
+                        ))}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3 whitespace-nowrap">
                       <div className="font-medium text-stone-900 dark:text-stone-100">{b.booking_date}</div>
                       <div className="text-xs text-stone-500 dark:text-stone-400">
                         {formatTimeRange12Hour(b.start_time, b.end_time)}
                       </div>
+                      {b.actual_start_at && (
+                        <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                          Started {formatKolkataTime(b.actual_start_at)}
+                          {b.actual_end_at ? ` · Ends ${formatKolkataTime(b.actual_end_at)}` : ""}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-3">
-                      <div className="max-w-[180px] truncate text-xs text-stone-600 dark:text-stone-300">
-                        {b.booking_services.map((s) => s.service_name).join(", ")}
+                      <div className="space-y-1">
+                        {(b.booking_services || []).map((service) => (
+                          <div key={service.id} className="text-xs text-stone-600 dark:text-stone-300 whitespace-nowrap">
+                            {service.service_name} <span className="text-stone-400">· {formatTimeRange12Hour(service.start_time, service.end_time)}</span>
+                          </div>
+                        ))}
                       </div>
                     </td>
                     <td className="py-2.5 px-3 font-extrabold text-stone-900 dark:text-stone-100">
                       {formatCurrency(b.estimated_total)}
+                      {Number(b.discount_amount || 0) > 0 && <div className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Bundle −{formatCurrency(b.discount_amount)}</div>}
                     </td>
                     <td className="py-2.5 px-3">
                       <BookingStatusBadge status={b.status} />
@@ -649,7 +767,7 @@ export default function SpaBookings() {
                         {["Booked", "Pending", "Confirmed"].includes(b.status) && (
                           <button
                             type="button"
-                            disabled={updatingStatusId === b.id}
+                            disabled={updatingStatusId === b.id || b.booking_date !== todayStr}
                             onClick={() =>
                               handleTransitionStatus(
                                 b.id,
@@ -658,7 +776,7 @@ export default function SpaBookings() {
                               )
                             }
                             className="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-stone-900 cursor-pointer transition shadow-2xs disabled:opacity-50 flex items-center gap-1"
-                            title="Check in customer and start therapy"
+                            title={b.booking_date === todayStr ? "Check in customer and start therapy" : `Therapy can start on ${b.booking_date}`}
                           >
                             <span>{updatingStatusId === b.id ? "Updating..." : "Start Therapy"}</span>
                           </button>
@@ -727,7 +845,7 @@ export default function SpaBookings() {
                             onClick={() => {
                               setSelectedBookingForReschedule(b);
                               setRescheduleForm({
-                                booking_date: b.booking_date,
+                                booking_date: b.booking_date >= tomorrowStr ? b.booking_date : tomorrowStr,
                                 start_time: "",
                                 staff_id: b.staff_id,
                               });
@@ -885,28 +1003,6 @@ export default function SpaBookings() {
                 )}
               </div>
 
-              {/* Therapist Selection */}
-              <div>
-                <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
-                  Primary Therapist *
-                </label>
-                <select
-                  required
-                  value={bookingForm.staff_id}
-                  onChange={(e) =>
-                    setBookingForm({ ...bookingForm, staff_id: e.target.value, start_time: "" })
-                  }
-                  className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
-                >
-                  <option value="">Select Therapist...</option>
-                  {therapists.map((th) => (
-                    <option key={th.id} value={th.id}>
-                      {th.full_name} — {th.designation} {th.specialization ? `(${th.specialization})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
               {/* Appointment Date */}
               <div>
                 <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
@@ -915,11 +1011,14 @@ export default function SpaBookings() {
                 <input
                   type="date"
                   required
-                  min={new Date().toISOString().split("T")[0]}
+                  min={tomorrowStr}
                   value={bookingForm.booking_date}
-                  onChange={(e) =>
-                    setBookingForm({ ...bookingForm, booking_date: e.target.value, start_time: "" })
-                  }
+                  onChange={(e) => setBookingForm((previous) => ({
+                    ...previous,
+                    booking_date: e.target.value,
+                    start_time: "",
+                    selected_services: previous.selected_services.map((item) => ({ ...item, start_time: "" })),
+                  }))}
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
                 />
               </div>
@@ -946,7 +1045,10 @@ export default function SpaBookings() {
                       {bookingForm.selected_services.length > 0 && (
                         <span className="block truncate text-xs text-stone-500 dark:text-stone-400">
                           {bookingForm.selected_services
-                            .map((selected) => availableServices.find((svc) => svc.id === Number(selected.service_id))?.name)
+                            .map((selected) => {
+                              const service = availableServices.find((svc) => svc.id === Number(selected.service_id));
+                              return service ? `${service.category_name || "Category"}: ${service.name}` : null;
+                            })
                             .filter(Boolean)
                             .join(", ")}
                         </span>
@@ -979,28 +1081,27 @@ export default function SpaBookings() {
                             type="checkbox"
                             checked={isSelected}
                             onChange={(e) => {
-                              if (e.target.checked) {
-                                setBookingForm({
-                                  ...bookingForm,
-                                  start_time: "",
-                                  selected_services: [
-                                    ...bookingForm.selected_services,
-                                    { service_id: svc.id, quantity: 1 },
-                                  ],
-                                });
-                              } else {
-                                setBookingForm({
-                                  ...bookingForm,
-                                  start_time: "",
-                                  selected_services: bookingForm.selected_services.filter(
-                                    (s) => Number(s.service_id) !== svc.id
-                                  ),
-                                });
+                              const checked = e.target.checked;
+                              if (checked && bookingForm.selected_services.length >= 3) {
+                                showWarning("A booking can include a maximum of three treatments.", "Treatment Limit");
+                                return;
                               }
+                              setBookingForm((previous) => ({
+                                ...previous,
+                                selected_services: checked
+                                  ? [
+                                      ...previous.selected_services.filter((item) => Number(item.service_id) !== svc.id),
+                                      { service_id: svc.id, quantity: 1, staff_id: "", start_time: "" },
+                                    ]
+                                  : previous.selected_services.filter((item) => Number(item.service_id) !== svc.id),
+                              }));
                             }}
                             className="rounded text-[#F59E0B] focus:ring-[#F59E0B]"
                           />
                           <div>
+                            <span className="block text-xs text-stone-500 dark:text-stone-400">
+                              {svc.category_name || "Uncategorized"}
+                            </span>
                             <span className="font-semibold text-stone-900 dark:text-stone-100">
                               {svc.name}
                             </span>
@@ -1017,66 +1118,78 @@ export default function SpaBookings() {
                 </div>
               </div>
 
-              {/* Dynamic Therapy-Based Available Slots */}
-              <div>
-                <div className="flex items-center justify-between mb-1">
-                  <label className="font-semibold text-stone-700 dark:text-stone-300">
-                    Available Appointment Time Slot *
-                  </label>
+              {/* Assign a therapist and available slot to every treatment. */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-stone-700 dark:text-stone-300">Treatment Schedule *</label>
+                  <span className="text-[11px] text-stone-500">Each treatment is assigned separately</span>
                 </div>
-                {loadingSlots ? (
-                  <div className="p-4 rounded-xl border border-dashed border-stone-300 dark:border-stone-700 text-center text-xs text-stone-500 flex items-center justify-center gap-2">
-                    <Clock size={14} className="animate-spin text-amber-500" />
-                    <span>Loading available therapy slots...</span>
+                {bookingForm.selected_services.length === 0 ? (
+                  <div className="rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/40 p-3 text-center text-xs text-stone-500">
+                    Select up to three treatments to assign their therapists and slots.
                   </div>
-                ) : slotsError ? (
-                  <div className="p-3 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 text-xs">
-                    {slotsError}
-                  </div>
-                ) : !bookingForm.staff_id || !bookingForm.booking_date || bookingForm.selected_services.length === 0 ? (
-                  <div className="p-3.5 rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50 dark:bg-stone-800/40 text-center text-xs text-stone-500">
-                    Select therapist, date, and treatment services to view available slots.
-                  </div>
-                ) : availableSlots.length === 0 ? (
-                  <div className="p-3.5 rounded-xl border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/30 text-center text-xs text-rose-600 dark:text-rose-400 font-medium">
-                    No available appointment slots for the selected date and therapist.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1.5 border border-stone-200 dark:border-stone-700 rounded-xl bg-stone-50/50 dark:bg-stone-800/40">
-                      {availableSlots.map((slot) => {
-                        const isSelected = bookingForm.start_time === slot.start_time;
-                        return (
-                          <button
-                            type="button"
-                            key={slot.start_time}
-                            onClick={() => setBookingForm((prev) => ({ ...prev, start_time: slot.start_time }))}
-                            className={`px-2.5 py-2 rounded-xl text-xs font-semibold transition border text-center cursor-pointer ${
-                              isSelected
-                                ? "bg-[#F59E0B] text-stone-900 border-[#F59E0B] shadow-xs ring-2 ring-amber-300 font-bold"
-                                : "bg-white dark:bg-stone-900 hover:bg-stone-100 dark:hover:bg-stone-800 text-stone-800 dark:text-stone-200 border-stone-200 dark:border-stone-700"
-                            }`}
-                            title={`Therapy: ${slot.display_text} (Therapist reserved until next available appointment)`}
-                          >
-                            {slot.display_text}
-                          </button>
-                        );
-                      })}
-                    </div>
-                    {bookingForm.start_time && (
-                      <p className="text-xs text-stone-600 dark:text-stone-300 flex items-center justify-between">
-                        <span>
-                          Selected: <strong className="text-amber-600 dark:text-amber-400">
-                            {availableSlots.find((s) => s.start_time === bookingForm.start_time)?.display_text || formatTimeRange12Hour(bookingForm.start_time, computedBookingStats.endTimeStr)}
-                          </strong>
-                        </span>
-                        <span className="text-[11px] text-stone-400">
-                          Therapist break reserved: 15 min after therapy
-                        </span>
-                      </p>
-                    )}
-                  </div>
-                )}
+                ) : bookingForm.selected_services.map((selectedItem, index) => {
+                  const service = availableServices.find((item) => Number(item.id) === Number(selectedItem.service_id));
+                  const eligibleForService = therapistsForService(selectedItem.service_id);
+                  const availableTreatmentSlots = getTreatmentSlotOptions(selectedItem);
+                  const isLoadingTreatmentSlots = Boolean(treatmentSlotLoading[selectedItem.service_id]);
+                  return (
+                    <section key={selectedItem.service_id} className="rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 p-3 space-y-2.5">
+                      <div>
+                        <p className="text-xs text-stone-500">Treatment {index + 1} · {service?.category_name || "Uncategorized"}</p>
+                        <p className="font-semibold text-stone-900 dark:text-stone-100">{service?.name || "Treatment"}</p>
+                        <p className="text-[11px] text-stone-500">{service?.duration_minutes || 0} mins · {formatCurrency(service?.price)}</p>
+                      </div>
+                      <select
+                        required
+                        value={selectedItem.staff_id || ""}
+                        disabled={eligibleForService.length === 0}
+                        onChange={(event) => setBookingForm((previous) => ({
+                          ...previous,
+                          selected_services: previous.selected_services.map((item) => Number(item.service_id) === Number(selectedItem.service_id)
+                            ? { ...item, staff_id: event.target.value, start_time: "" }
+                            : item),
+                        }))}
+                        className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
+                      >
+                        <option value="">{eligibleForService.length ? "Select therapist for this treatment..." : "No therapist assigned to this category"}</option>
+                        {eligibleForService.map((therapist) => (
+                          <option key={therapist.id} value={therapist.id}>{therapist.full_name} · {therapist.designation}</option>
+                        ))}
+                      </select>
+                      {selectedItem.staff_id && (
+                        <>
+                          {treatmentSlotErrors[selectedItem.service_id] && <p className="text-xs text-rose-600">{treatmentSlotErrors[selectedItem.service_id]}</p>}
+                          {isLoadingTreatmentSlots ? (
+                            <div className="flex items-center gap-2 p-2 text-xs text-stone-500"><Clock size={13} className="animate-spin" />Loading available slots...</div>
+                          ) : availableTreatmentSlots.length === 0 ? (
+                            <p className="rounded-lg bg-amber-50 dark:bg-amber-950/30 p-2 text-xs text-amber-700 dark:text-amber-300">No available slot fits this treatment and the other selected treatments.</p>
+                          ) : (
+                            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                              {availableTreatmentSlots.map((slot) => (
+                                <button
+                                  type="button"
+                                  key={slot.start_time}
+                                  onClick={() => setBookingForm((previous) => ({
+                                    ...previous,
+                                    selected_services: previous.selected_services.map((item) => Number(item.service_id) === Number(selectedItem.service_id)
+                                      ? { ...item, start_time: slot.start_time }
+                                      : item),
+                                  }))}
+                                  className={`rounded-lg border px-2 py-2 text-xs font-semibold transition ${selectedItem.start_time === slot.start_time
+                                    ? "border-amber-500 bg-amber-100 text-stone-900 ring-2 ring-amber-300 dark:bg-amber-950/50"
+                                    : "border-stone-200 bg-white text-stone-800 hover:bg-stone-50 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"}`}
+                                >
+                                  {slot.display_text}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </section>
+                  );
+                })}
               </div>
 
               {/* Computed Duration, End Time and Conflict Bar */}
@@ -1090,10 +1203,15 @@ export default function SpaBookings() {
                 <div>
                   <span className="text-stone-500 dark:text-stone-400">Appointment Window: </span>
                   <span className="font-bold text-stone-900 dark:text-stone-100">
-                    {bookingForm.start_time ? formatTimeRange12Hour(bookingForm.start_time, computedBookingStats.endTimeStr) : "--:--"}
+                    {computedBookingStats.startTime ? formatTimeRange12Hour(computedBookingStats.startTime, computedBookingStats.endTimeStr) : "--:--"}
                   </span>
                 </div>
-                <div>
+                <div className="text-right">
+                  {computedBookingStats.discountRate > 0 && (
+                    <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                      {computedBookingStats.discountRate * 100}% bundle discount · −{formatCurrency(computedBookingStats.discountAmount)}
+                    </div>
+                  )}
                   <span className="text-stone-500 dark:text-stone-400">Estimated Total: </span>
                   <span className="font-extrabold text-stone-900 dark:text-stone-100">
                     {formatCurrency(computedBookingStats.estimatedPrice)}
@@ -1126,7 +1244,7 @@ export default function SpaBookings() {
                 </button>
                 <button
                   type="submit"
-                  disabled={!bookingForm.start_time || computedBookingStats.totalMinutes <= 0}
+                  disabled={bookingForm.selected_services.length === 0 || bookingForm.selected_services.some((item) => !item.staff_id || !item.start_time) || computedBookingStats.totalMinutes <= 0}
                   className="px-5 py-2 font-bold rounded-xl bg-gradient-to-r from-[#FFB02E] via-[#F59E0B] to-[#D97706] text-[#0D1420] font-bold hover:opacity-95 cursor-pointer transition shadow-xs disabled:opacity-50"
                 >
                   Confirm & Schedule
@@ -1157,19 +1275,24 @@ export default function SpaBookings() {
             <form onSubmit={handleRescheduleSubmit} className="mt-4 space-y-4 text-xs sm:text-sm">
               <div>
                 <label className="block font-semibold text-stone-700 dark:text-stone-300 mb-1">
-                  Therapist
+                  Therapist for all treatments
                 </label>
                 <select
                   value={rescheduleForm.staff_id}
+                  disabled={rescheduleEligibleTherapists.length === 0}
                   onChange={(e) => setRescheduleForm({ ...rescheduleForm, staff_id: e.target.value, start_time: "" })}
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
                 >
-                  {therapists.map((th) => (
+                  {rescheduleEligibleTherapists.length === 0 && (
+                    <option value="">No active therapist covers this booking's treatment categories</option>
+                  )}
+                  {rescheduleEligibleTherapists.map((th) => (
                     <option key={th.id} value={th.id}>
                       {th.full_name} ({th.designation})
                     </option>
                   ))}
                 </select>
+                <p className="mt-1 text-[11px] text-stone-500">The bundle will be rescheduled as consecutive treatment slots with this therapist.</p>
               </div>
 
               <div>
@@ -1179,7 +1302,7 @@ export default function SpaBookings() {
                 <input
                   type="date"
                   required
-                  min={new Date().toISOString().split("T")[0]}
+                  min={tomorrowStr}
                   value={rescheduleForm.booking_date}
                   onChange={(e) => setRescheduleForm({ ...rescheduleForm, booking_date: e.target.value, start_time: "" })}
                   className="w-full px-3 py-2 rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-800 text-stone-900 dark:text-stone-100 focus:ring-2 focus:ring-[#F59E0B] focus:outline-none"
@@ -1367,14 +1490,7 @@ export default function SpaBookings() {
               </div>
 
               <div>
-                <h3 className="font-bold text-stone-800 dark:text-stone-200 mb-1">Assigned Specialist</h3>
-                <p className="text-stone-700 dark:text-stone-300 font-semibold">
-                  {selectedBookingDetails.therapist_name}
-                </p>
-              </div>
-
-              <div>
-                <h3 className="font-bold text-stone-800 dark:text-stone-200 mb-1">Selected Services</h3>
+                <h3 className="font-bold text-stone-800 dark:text-stone-200 mb-1">Treatment Schedule</h3>
                 <div className="space-y-1">
                   {selectedBookingDetails.booking_services.map((bs) => (
                     <div
@@ -1385,7 +1501,7 @@ export default function SpaBookings() {
                         <span className="font-medium text-stone-800 dark:text-stone-200">
                           {bs.service_name}
                         </span>
-                        <span className="text-stone-400 ml-1.5">({bs.duration_minutes}m)</span>
+                        <div className="text-stone-500">{bs.therapist_name || selectedBookingDetails.therapist_name} · {formatTimeRange12Hour(bs.start_time, bs.end_time)} · {bs.duration_minutes} mins</div>
                       </div>
                       <span className="font-bold text-stone-900 dark:text-stone-100">
                         {formatCurrency(bs.subtotal)}

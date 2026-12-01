@@ -21,6 +21,7 @@ import { formatTimeRange12Hour } from "../utils/timeFormat";
 import PageHeader from "../../../components/PageHeader";
 import AlertBanner from "../../../components/AlertBanner";
 import StatCard from "../../../components/StatCard";
+import Pagination from "../../../components/Pagination";
 import { CARD_STYLES } from "../../../utils/themeTokens";
 
 function formatCurrency(val) {
@@ -32,6 +33,7 @@ export default function SpaDashboard() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [schedulePage, setSchedulePage] = useState(1);
   const navigate = useNavigate();
 
   const fetchSummary = useCallback(async () => {
@@ -52,6 +54,13 @@ export default function SpaDashboard() {
   }, [fetchSummary]);
 
   const schedule = data?.today_schedule || [];
+  const schedulePageSize = 5;
+  const schedulePageCount = Math.max(1, Math.ceil(schedule.length / schedulePageSize));
+  const paginatedSchedule = schedule.slice((schedulePage - 1) * schedulePageSize, schedulePage * schedulePageSize);
+
+  useEffect(() => {
+    setSchedulePage((page) => Math.min(page, schedulePageCount));
+  }, [schedulePageCount]);
 
   return (
     <div className="space-y-4">
@@ -274,7 +283,7 @@ export default function SpaDashboard() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100 dark:divide-stone-800 text-stone-700 dark:text-stone-200">
-                {schedule.map((b) => (
+                {paginatedSchedule.map((b) => (
                   <tr
                     key={b.id}
                     className="hover:bg-stone-50/60 dark:hover:bg-stone-800/40 transition cursor-pointer"
@@ -291,11 +300,19 @@ export default function SpaDashboard() {
                       <div className="text-xs text-stone-400">{b.customer_phone}</div>
                     </td>
                     <td className="py-2.5 px-3.5 font-medium text-stone-800 dark:text-stone-200">
-                      {b.therapist_name}
+                      <div className="space-y-1">
+                        {(b.booking_services || []).map((service) => (
+                          <div key={service.id} className="text-xs whitespace-nowrap">{service.therapist_name || b.therapist_name}</div>
+                        ))}
+                      </div>
                     </td>
                     <td className="py-2.5 px-3.5">
-                      <div className="max-w-[200px] truncate text-xs text-stone-600 dark:text-stone-300">
-                        {b.booking_services.map((s) => s.service_name).join(", ")}
+                      <div className="space-y-1">
+                        {(b.booking_services || []).map((service) => (
+                          <div key={service.id} className="text-xs text-stone-600 dark:text-stone-300 whitespace-nowrap">
+                            {service.service_name} <span className="text-stone-400">· {formatTimeRange12Hour(service.start_time, service.end_time)}</span>
+                          </div>
+                        ))}
                       </div>
                     </td>
                     <td className="py-2.5 px-3.5 font-bold text-stone-900 dark:text-stone-100">
@@ -320,6 +337,17 @@ export default function SpaDashboard() {
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+        {!loading && schedule.length > 0 && (
+          <div className="px-4 pb-3">
+            <Pagination
+              currentPage={schedulePage}
+              totalPages={schedulePageCount}
+              totalRecords={schedule.length}
+              pageSize={schedulePageSize}
+              onPageChange={setSchedulePage}
+            />
           </div>
         )}
       </div>

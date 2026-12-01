@@ -1,6 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { Plus, Search, Pencil, Eye, Trash2, RefreshCw, Mail, Phone, MapPin, Users } from "lucide-react";
+import {
+  Plus,
+  Search,
+  Pencil,
+  Eye,
+  Trash2,
+  RefreshCw,
+  Mail,
+  Phone,
+  MapPin,
+  Users,
+} from "lucide-react";
 
 import {
   getAllCustomers,
@@ -20,7 +31,10 @@ import StatCard from "../components/StatCard";
 import Pagination from "../components/Pagination";
 import BulkSelectionBar from "../components/BulkSelectionBar";
 import useBulkSelection from "../hooks/useBulkSelection";
-import { validateEmailAddress, validateMobileNumber } from "../utils/validation";
+import {
+  validateEmailAddress,
+  validateMobileNumber,
+} from "../utils/validation";
 
 const EMPTY_FORM = {
   full_name: "",
@@ -52,7 +66,8 @@ const getErrorMessage = (error) => {
 // ==========================================
 
 export default function Customers() {
-  const { showSuccess, showUpdate, showDelete, showError, confirm } = useNotification();
+  const { showSuccess, showUpdate, showDelete, showError, confirm } =
+    useNotification();
   const [customers, setCustomers] = useState([]);
   const { selectedIds, toggle, toggleMany, clear } = useBulkSelection();
 
@@ -119,7 +134,10 @@ export default function Customers() {
     });
   }, [customers, search]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredCustomers.length / pageSize));
+  const totalPages = Math.max(
+    1,
+    Math.ceil(filteredCustomers.length / pageSize),
+  );
   const paginatedCustomers = useMemo(() => {
     const start = (currentPage - 1) * pageSize;
     return filteredCustomers.slice(start, start + pageSize);
@@ -184,7 +202,8 @@ export default function Customers() {
     setFormError("");
     const nextFieldErrors = {};
     if (form.full_name.trim().length < 2) {
-      nextFieldErrors.full_name = "Full name must contain at least 2 characters.";
+      nextFieldErrors.full_name =
+        "Full name must contain at least 2 characters.";
     }
     const phoneCheck = validateMobileNumber(form.phone, { required: true });
     if (!phoneCheck.valid) nextFieldErrors.phone = phoneCheck.error;
@@ -216,7 +235,10 @@ export default function Customers() {
           await deleteCustomerImage(customerId);
         }
 
-        showUpdate("Customer details updated successfully.", "Customer Updated");
+        showUpdate(
+          "Customer details updated successfully.",
+          "Customer Updated",
+        );
       } else {
         const created = await createCustomer(customerData);
         customerId = created?.id;
@@ -275,8 +297,8 @@ export default function Customers() {
   const handleDelete = async (customer) => {
     const confirmed = await confirm({
       title: "Delete Customer",
-      message: `Are you sure you want to delete ${customer.full_name}? This action cannot be undone.`,
-      confirmText: "Delete",
+      message: `Remove ${customer.full_name} from active customers? Customers with ongoing orders cannot be removed. Historical transactions will be retained.`,
+      confirmText: "Remove Customer",
       cancelText: "Cancel",
       variant: "danger",
     });
@@ -290,27 +312,46 @@ export default function Customers() {
         previous.filter((item) => item.id !== customer.id),
       );
 
-      showDelete(`${customer.full_name} deleted successfully.`, "Customer Deleted");
+      showDelete(
+        `${customer.full_name} was removed from active customers. Historical transactions were preserved.`,
+        "Customer Removed",
+      );
     } catch (error) {
       showError(getErrorMessage(error), "Delete Failed");
     }
   };
 
   const handleDeleteSelected = async () => {
-    const targets = customers.filter((customer) => selectedIds.has(customer.id));
+    const targets = customers.filter((customer) =>
+      selectedIds.has(customer.id),
+    );
     const confirmed = await confirm({
       title: "Delete Selected Customers",
-      message: `Permanently delete ${targets.length} selected customer(s)? Customers linked to orders may be protected by the server.`,
-      confirmText: "Delete Selected",
+      message: `Remove ${targets.length} selected customer(s) from active customers? Customers with ongoing orders cannot be removed. Historical transactions will be retained.`,
+      confirmText: "Remove Selected",
       variant: "danger",
     });
     if (!confirmed) return;
-    const results = await Promise.allSettled(targets.map((customer) => deleteCustomer(customer.id)));
-    const deletedIds = targets.filter((_, index) => results[index].status === "fulfilled").map((customer) => customer.id);
-    setCustomers((previous) => previous.filter((customer) => !deletedIds.includes(customer.id)));
+    const results = await Promise.allSettled(
+      targets.map((customer) => deleteCustomer(customer.id)),
+    );
+    const deletedIds = targets
+      .filter((_, index) => results[index].status === "fulfilled")
+      .map((customer) => customer.id);
+    setCustomers((previous) =>
+      previous.filter((customer) => !deletedIds.includes(customer.id)),
+    );
     clear();
-    if (deletedIds.length) showDelete(`${deletedIds.length} customer(s) deleted successfully.`, "Customers Deleted");
-    if (deletedIds.length < targets.length) showError(`${targets.length - deletedIds.length} customer(s) could not be deleted because of linked records or another server rule.`, "Some Deletions Failed");
+    if (deletedIds.length)
+      showDelete(
+        `${deletedIds.length} customer(s) removed. Historical transactions were preserved.`,
+        "Customers Removed",
+      );
+    if (deletedIds.length < targets.length)
+      showError(
+        `${targets.length - deletedIds.length} customer(s) have orders or dining sessions still in progress and could not be removed.`,
+        "Some Customers Not Removed",
+      );
   };
 
   return (
@@ -357,14 +398,21 @@ export default function Customers() {
       </div>
 
       {/* TABLE CONTAINER */}
-      <BulkSelectionBar count={selectedIds.size} onDelete={handleDeleteSelected} onClear={clear} />
+      <BulkSelectionBar
+        count={selectedIds.size}
+        onDelete={handleDeleteSelected}
+        onClear={clear}
+      />
       <div className="overflow-hidden rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-white dark:bg-[#101722] shadow-xs">
         {/* SEARCH AND REFRESH */}
         <div className="flex flex-col gap-3 border-b border-[#E5E9F0] dark:border-[#1E293B] px-4 py-3 md:flex-row md:items-center md:justify-between">
           <div>
-            <h2 className="text-sm sm:text-base font-bold text-stone-900 dark:text-white">Registered Customers</h2>
+            <h2 className="text-sm sm:text-base font-bold text-stone-900 dark:text-white">
+              Registered Customers
+            </h2>
             <p className="mt-0.5 text-xs text-stone-500 dark:text-[#8A9AB2]">
-              {filteredCustomers.length} {filteredCustomers.length === 1 ? "record" : "records"} found
+              {filteredCustomers.length}{" "}
+              {filteredCustomers.length === 1 ? "record" : "records"} found
             </p>
           </div>
 
@@ -406,7 +454,24 @@ export default function Customers() {
             </colgroup>
             <thead className="bg-stone-50/80 dark:bg-stone-900/60 text-[11px] font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
               <tr>
-                <th className="w-10 px-3 py-2.5 text-center"><input type="checkbox" aria-label="Select all customers on this page" checked={paginatedCustomers.length > 0 && paginatedCustomers.every((customer) => selectedIds.has(customer.id))} onChange={() => toggleMany(paginatedCustomers.map((customer) => customer.id))} className="h-4 w-4 accent-amber-500" /></th>
+                <th className="w-10 px-3 py-2.5 text-center">
+                  <input
+                    type="checkbox"
+                    aria-label="Select all customers on this page"
+                    checked={
+                      paginatedCustomers.length > 0 &&
+                      paginatedCustomers.every((customer) =>
+                        selectedIds.has(customer.id),
+                      )
+                    }
+                    onChange={() =>
+                      toggleMany(
+                        paginatedCustomers.map((customer) => customer.id),
+                      )
+                    }
+                    className="h-4 w-4 accent-amber-500"
+                  />
+                </th>
                 <th className="px-3.5 py-2.5">Customer</th>
                 <th className="px-3.5 py-2.5">Phone Number</th>
                 <th className="px-3.5 py-2.5">Email Address</th>
@@ -440,7 +505,15 @@ export default function Customers() {
                     key={customer.id}
                     className="transition hover:bg-stone-50/70 dark:hover:bg-stone-800/40"
                   >
-                    <td className="w-10 px-3 py-2.5 text-center"><input type="checkbox" aria-label={`Select customer ${customer.full_name}`} checked={selectedIds.has(customer.id)} onChange={() => toggle(customer.id)} className="h-4 w-4 accent-amber-500" /></td>
+                    <td className="w-10 px-3 py-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        aria-label={`Select customer ${customer.full_name}`}
+                        checked={selectedIds.has(customer.id)}
+                        onChange={() => toggle(customer.id)}
+                        className="h-4 w-4 accent-amber-500"
+                      />
+                    </td>
                     {/* CUSTOMER */}
                     <td className="px-3.5 py-2.5">
                       <div className="flex items-center gap-2.5">
@@ -448,16 +521,15 @@ export default function Customers() {
                           <AuthenticatedImage
                             src={customer.image_url}
                             alt={customer.full_name}
-                            fallback={customer.full_name.charAt(0).toUpperCase()}
+                            fallback={customer.full_name
+                              .charAt(0)
+                              .toUpperCase()}
                           />
                         </div>
 
                         <div className="min-w-0">
                           <p className="font-semibold text-stone-900 dark:text-white leading-tight">
                             {customer.full_name}
-                          </p>
-                          <p className="text-[11px] text-stone-400">
-                            ID: #{customer.id}
                           </p>
                         </div>
                       </div>
@@ -531,7 +603,6 @@ export default function Customers() {
       {showModal && (
         <ModalShell
           title={editingCustomer ? "Edit Customer Record" : "Add New Customer"}
-          subtitle="Enter contact details and customer profile information."
           onClose={() => setShowModal(false)}
         >
           <form onSubmit={handleSubmit} className="space-y-4">
@@ -561,7 +632,7 @@ export default function Customers() {
               name="full_name"
               value={form.full_name}
               onChange={handleChange}
-              placeholder="e.g. Rahul Sharma"
+              placeholder="Enter name"
               required
               minLength={2}
               maxLength={100}
@@ -574,7 +645,7 @@ export default function Customers() {
               type="tel"
               value={form.phone}
               onChange={handleChange}
-              placeholder="e.g. 9876543210"
+              placeholder="Enter mobile number"
               required
               maxLength={16}
               error={fieldErrors.phone}
@@ -586,7 +657,7 @@ export default function Customers() {
               type="email"
               value={form.email}
               onChange={handleChange}
-              placeholder="e.g. rahul@example.com"
+              placeholder="Enter email address"
               required
               maxLength={150}
               error={fieldErrors.email}
@@ -652,7 +723,9 @@ export default function Customers() {
                     <AuthenticatedImage
                       src={viewingCustomer.image_url}
                       alt={viewingCustomer.full_name}
-                      fallback={viewingCustomer.full_name.charAt(0).toUpperCase()}
+                      fallback={viewingCustomer.full_name
+                        .charAt(0)
+                        .toUpperCase()}
                     />
                   </div>
 
@@ -753,7 +826,14 @@ function FormField({
         aria-describedby={error ? `${name}-error` : undefined}
         className={`w-full rounded-lg border bg-white dark:bg-[#151D29] px-3 py-2 text-sm text-stone-900 dark:text-[#F8FAFC] outline-none transition focus:ring-2 focus:ring-[#F59E0B]/30 ${error ? "border-red-500 focus:border-red-500" : "border-stone-300 dark:border-[#1E293B] focus:border-[#F59E0B]"}`}
       />
-      {error && <p id={`${name}-error`} className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{error}</p>}
+      {error && (
+        <p
+          id={`${name}-error`}
+          className="mt-1 text-xs font-medium text-red-600 dark:text-red-400"
+        >
+          {error}
+        </p>
+      )}
     </div>
   );
 }

@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import {
   ArrowLeft,
   ArrowRight,
   CalendarDays,
   CheckCircle2,
+  CreditCard,
   ClipboardCheck,
   Clock,
   Edit3,
   Eye,
-  FileText,
   History,
   LogIn,
   Plus,
@@ -80,6 +80,7 @@ const INITIAL_GUEST_FORM = {
 
 export default function VillaBookings() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const { showSuccess, showError } = useNotification();
 
@@ -97,6 +98,7 @@ export default function VillaBookings() {
   // Filters & Pagination for All Stays
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const [statusFilter, setStatusFilter] = useState("");
+  const [bookingSort, setBookingSort] = useState("newest");
   const [villaFilter, setVillaFilter] = useState("");
   const [unitFilter, setUnitFilter] = useState("");
   const [dateFrom, setDateFrom] = useState("");
@@ -119,31 +121,30 @@ export default function VillaBookings() {
   const [selectedUnit, setSelectedUnit] = useState(null);
   const [guestSearch, setGuestSearch] = useState("");
   const [selectedGuestId, setSelectedGuestId] = useState(preselectedGuestId);
-  const [wizardError, setWizardError] = useState("");
   const [wizardFieldErrors, setWizardFieldErrors] = useState({});
   const [submittingBooking, setSubmittingBooking] = useState(false);
 
   // Inline Add Guest Modal (preserves wizard state)
   const [inlineGuestOpen, setInlineGuestOpen] = useState(false);
   const [inlineGuestForm, setInlineGuestForm] = useState(INITIAL_GUEST_FORM);
-  const [inlineGuestError, setInlineGuestError] = useState("");
   const [inlineGuestFieldErrors, setInlineGuestFieldErrors] = useState({});
   const [savingGuest, setSavingGuest] = useState(false);
 
   // Edit Stay Modal (for Reserved / Confirmed bookings)
   const [editTarget, setEditTarget] = useState(null);
   const [editForm, setEditForm] = useState({});
-  const [editError, setEditError] = useState("");
   const [editFieldErrors, setEditFieldErrors] = useState({});
   const [savingEdit, setSavingEdit] = useState(false);
 
   // Lifecycle Action Modal (Check-In / Check-Out / Cancel / No Show)
   const [actionModal, setActionModal] = useState(null);
   const [actionReason, setActionReason] = useState("");
-  const [actionError, setActionError] = useState("");
   const [actionSubmitting, setActionSubmitting] = useState(false);
   const [checkoutSummary, setCheckoutSummary] = useState(null);
   const [checkoutSummaryLoading, setCheckoutSummaryLoading] = useState(false);
+  const [paymentTarget, setPaymentTarget] = useState(null);
+  const [paymentForm, setPaymentForm] = useState({ amount: "", method: "UPI", reference: "" });
+  const [paymentSubmitting, setPaymentSubmitting] = useState(false);
 
   // Stay Details Modal
   const [detailBooking, setDetailBooking] = useState(null);
@@ -191,10 +192,9 @@ export default function VillaBookings() {
 
   useEffect(() => {
     setPage(1);
-  }, [searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo]);
+  }, [searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo, bookingSort]);
 
   const checkAvailability = async (advanceToStep2 = true) => {
-    setWizardError("");
     const errors = {};
     const today = toIsoDate(0);
     if (!stayForm.check_in) errors.check_in = "Select a check-in date.";
@@ -227,7 +227,7 @@ export default function VillaBookings() {
         setStep(2);
       }
     } catch (err) {
-      setWizardError(villaError(err));
+      showError(villaError(err), "Could Not Check Availability");
     } finally {
       setCheckingAvail(false);
     }
@@ -235,7 +235,6 @@ export default function VillaBookings() {
 
   const handleSaveInlineGuest = async (e) => {
     e.preventDefault();
-    setInlineGuestError("");
     const errors = {};
     if (!inlineGuestForm.full_name.trim() || inlineGuestForm.full_name.trim().length < 2) {
       errors.full_name = "Guest name must contain at least 2 characters.";
@@ -273,14 +272,13 @@ export default function VillaBookings() {
       setInlineGuestForm(INITIAL_GUEST_FORM);
       showSuccess(`Guest "${data.full_name}" registered and selected.`);
     } catch (err) {
-      setInlineGuestError(villaError(err));
+      showError(villaError(err), "Could Not Save Guest");
     } finally {
       setSavingGuest(false);
     }
   };
 
   const handleCreateBooking = async () => {
-    setWizardError("");
     if (!selectedUnit) {
       setWizardFieldErrors((previous) => ({ ...previous, unit: "Select an available accommodation unit." }));
       setStep(2);
@@ -316,7 +314,7 @@ export default function VillaBookings() {
       setWizardOpen(false);
       await loadData();
     } catch (err) {
-      setWizardError(villaError(err));
+      showError(villaError(err), "Could Not Create Reservation");
     } finally {
       setSubmittingBooking(false);
     }
@@ -324,7 +322,6 @@ export default function VillaBookings() {
 
   const openEditBooking = (booking) => {
     setEditTarget(booking);
-    setEditError("");
     setEditForm({
       unit_id: String(booking.unit_id),
       guest_id: String(booking.guest_id || booking.customer_id || ""),
@@ -338,7 +335,6 @@ export default function VillaBookings() {
   const handleSaveEdit = async (e) => {
     e.preventDefault();
     if (!editTarget) return;
-    setEditError("");
     const errors = {};
     if (editForm.check_in < todayKolkata) {
       errors.check_in = "Check-in date cannot be in the past.";
@@ -364,14 +360,13 @@ export default function VillaBookings() {
       setEditTarget(null);
       await loadData();
     } catch (err) {
-      setEditError(villaError(err));
+      showError(villaError(err), "Could Not Update Stay");
     } finally {
       setSavingEdit(false);
     }
   };
 
-  const openActionModal = async (booking, targetStatus) => {
-    setActionError("");
+  const openActionModal = useCallback(async (booking, targetStatus) => {
     setActionReason("");
     setCheckoutSummary(null);
     setActionModal({ booking, targetStatus });
@@ -381,16 +376,27 @@ export default function VillaBookings() {
         const { data } = await villasApi.checkoutSummary(booking.id);
         setCheckoutSummary(data);
       } catch (err) {
-        setActionError(villaError(err));
+        showError(villaError(err), "Could Not Load Checkout Summary");
       } finally {
         setCheckoutSummaryLoading(false);
       }
     }
-  };
+  }, [showError]);
+
+  useEffect(() => {
+    const bookingId = location.state?.reopenCheckoutBookingId;
+    if (!bookingId || !bookings.length) return;
+    const booking = bookings.find((item) => Number(item.id) === Number(bookingId));
+    if (!booking) return;
+    openActionModal(booking, "Checked Out");
+    navigate(location.pathname, { replace: true, state: null });
+  }, [bookings, location.pathname, location.state, navigate, openActionModal]);
 
   const handleConfirmStatusChange = async (booking, targetStatus, reason = null) => {
-    setActionError("");
     setActionSubmitting(true);
+    const earlyCheckoutRefundDue = Number(
+      checkoutSummary?.early_checkout_refund_due || 0,
+    );
     try {
       await villasApi.bookingStatus(booking.id, targetStatus, reason);
       showSuccess(`Stay ${booking.booking_number} updated to "${targetStatus}".`);
@@ -398,15 +404,75 @@ export default function VillaBookings() {
       setCheckoutSummary(null);
       setActionReason("");
       await loadData();
-    } catch (err) {
-      const msg = villaError(err);
-      if (actionModal) {
-        setActionError(msg);
-      } else {
-        showError(msg);
+      if (
+        targetStatus === "Checked Out" &&
+        earlyCheckoutRefundDue > 0 &&
+        booking.invoice_id
+      ) {
+        navigate("/villas/invoices", {
+          state: { openInvoiceId: booking.invoice_id },
+        });
       }
+    } catch (err) {
+      showError(villaError(err), "Could Not Update Stay");
     } finally {
       setActionSubmitting(false);
+    }
+  };
+
+  const openPaymentModal = (booking, afterPayment = "") => {
+    const amountDue = Number(booking.invoice_balance_due || 0);
+    const halfRequired = Number(((Number(booking.invoice_total ?? booking.total_amount ?? 0)) / 2).toFixed(2));
+    const minimumAdvanceDue = Math.max(0, halfRequired - Number(booking.invoice_paid || 0));
+    setPaymentForm({
+      amount: String(afterPayment === "checkin" ? Math.min(amountDue, minimumAdvanceDue || amountDue) : amountDue),
+      method: "UPI",
+      reference: "",
+    });
+    setPaymentTarget({ booking, afterPayment });
+  };
+
+  const openCheckoutPayment = async (booking) => {
+    try {
+      const { data } = await villasApi.checkoutSummary(booking.id);
+      openPaymentModal({
+        ...booking,
+        invoice_total: data.total_amount,
+        invoice_paid: data.net_paid,
+        invoice_balance_due: data.remaining_balance,
+      }, "checkout");
+      await loadData();
+    } catch (err) {
+      showError(villaError(err), "Could Not Prepare Checkout Payment");
+    }
+  };
+
+  const handleReceivePayment = async (event) => {
+    event.preventDefault();
+    if (!paymentTarget?.booking?.invoice_id) return;
+    setPaymentSubmitting(true);
+    try {
+      await villasApi.receivePayment(paymentTarget.booking.invoice_id, {
+        amount: paymentForm.amount,
+        method: paymentForm.method,
+        reference: paymentForm.reference.trim() || undefined,
+      });
+      const { afterPayment, booking } = paymentTarget;
+      setPaymentTarget(null);
+      setPaymentForm({ amount: "", method: "UPI", reference: "" });
+      showSuccess("Payment recorded against the stay invoice.");
+      await loadData();
+      navigate("/villas/invoices", {
+        state: {
+          openInvoiceId: booking.invoice_id,
+          returnToBookingId: booking.id,
+          resumeCheckout: afterPayment === "checkout",
+        },
+      });
+    } catch (err) {
+      showError(villaError(err), "Could Not Record Payment");
+    } finally {
+      setPaymentSubmitting(false);
     }
   };
 
@@ -459,8 +525,8 @@ export default function VillaBookings() {
         (b.unit_name || "").toLowerCase().includes(q) ||
         (b.villa_name || "").toLowerCase().includes(q)
       );
-    });
-  }, [bookings, searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo]);
+    }).sort((a, b) => bookingSort === "oldest" ? Number(a.id) - Number(b.id) : Number(b.id) - Number(a.id));
+  }, [bookings, searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo, bookingSort]);
 
   const totalRecords = filteredBookings.length;
   const totalPages = Math.max(1, Math.ceil(totalRecords / PAGE_SIZE));
@@ -479,7 +545,7 @@ export default function VillaBookings() {
   useEffect(() => {
     setSelectedBookingIds(new Set());
     setBulkFailures([]);
-  }, [searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo, safePage]);
+  }, [searchQuery, statusFilter, villaFilter, unitFilter, dateFrom, dateTo, bookingSort, safePage]);
 
   const handleDeleteBooking = async () => {
     if (!deleteTarget) return;
@@ -657,10 +723,11 @@ export default function VillaBookings() {
       cellClassName: "!px-2.5 whitespace-nowrap",
       render: (b) => {
         const canEdit = ["Reserved", "Confirmed"].includes(b.status);
-        const hasPrimaryCta =
-          b.status === "Reserved" ||
-          (b.status === "Confirmed" && Boolean(b.can_check_in)) ||
-          (b.status === "Checked In" && Boolean(b.can_check_out));
+        const total = Number(b.invoice_total ?? b.total_amount ?? 0);
+        const minimumAdvance = Number((total / 2).toFixed(2));
+        const paid = Number(b.invoice_paid || 0);
+        const balance = Number(b.invoice_balance_due || 0);
+        const needsAdvance = paid + 0.01 < minimumAdvance;
         return (
           <div className="inline-flex items-center justify-end gap-1">
             {b.status === "Reserved" && (
@@ -673,7 +740,17 @@ export default function VillaBookings() {
               </button>
             )}
 
-            {b.status === "Confirmed" && Boolean(b.can_check_in) && (
+            {b.status === "Confirmed" && balance > 0 && (
+              <button
+                type="button"
+                onClick={() => openPaymentModal(b, "checkin")}
+                className="inline-flex items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"
+              >
+                <CreditCard size={12} /> Pay {needsAdvance ? "Advance" : "Balance"}
+              </button>
+            )}
+
+            {b.status === "Confirmed" && Boolean(b.can_check_in) && !needsAdvance && (
               <button
                 type="button"
                 onClick={() => openActionModal(b, "Checked In")}
@@ -684,23 +761,34 @@ export default function VillaBookings() {
             )}
 
             {b.status === "Checked In" && Boolean(b.can_check_out) && (
-              <button
-                type="button"
-                onClick={() => openActionModal(b, "Checked Out")}
-                className="rounded-lg bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"
-              >
-                Check Out
-              </button>
+              <>
+                {balance > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => openCheckoutPayment(b)}
+                    className="inline-flex items-center gap-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"
+                  >
+                    <CreditCard size={12} /> Pay Balance
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openActionModal(b, "Checked Out")}
+                  className="rounded-lg bg-amber-50 dark:bg-amber-950/40 px-2 py-1 text-[11px] font-semibold text-amber-800 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"
+                >
+                  Check Out
+                </button>
+              </>
             )}
 
-            {!hasPrimaryCta && b.invoice_number && (
+            {b.invoice_number && balance > 0 && (
               <button
                 type="button"
-                onClick={() => navigate(`/villas/invoices?search=${b.invoice_number}`)}
-                title="Open Invoice"
+                onClick={() => openPaymentModal(b)}
+                title="Record Payment"
                 className="rounded-lg p-1 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 cursor-pointer"
               >
-                <FileText size={14} />
+                <CreditCard size={14} />
               </button>
             )}
 
@@ -870,14 +958,6 @@ export default function VillaBookings() {
               ))}
             </div>
           </div>
-
-          {wizardError && (
-            <AlertBanner
-              variant="error"
-              message={wizardError}
-              onDismiss={() => setWizardError("")}
-            />
-          )}
 
           {step === 1 && (
             <div className="space-y-4">
@@ -1102,7 +1182,6 @@ export default function VillaBookings() {
                 <button
                   type="button"
                   onClick={() => {
-                    setInlineGuestError("");
                     setInlineGuestForm(INITIAL_GUEST_FORM);
                     setInlineGuestOpen(true);
                   }}
@@ -1276,16 +1355,30 @@ export default function VillaBookings() {
               Status
             </label>
             <select
-              value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value)}
+              value={statusFilter || `sort:${bookingSort}`}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value.startsWith("sort:")) {
+                  setStatusFilter("");
+                  setBookingSort(value.slice(5));
+                } else {
+                  setStatusFilter(value);
+                }
+              }}
               className={INPUT_STYLES.select}
             >
-              <option value="">All Statuses</option>
-              {BOOKING_STATUSES.map((s) => (
-                <option key={s} value={s}>
-                  {s}
-                </option>
-              ))}
+              <optgroup label="Filter by status">
+                <option value="">All Statuses</option>
+                {BOOKING_STATUSES.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Sort bookings">
+                <option value="sort:newest">Newest first</option>
+                <option value="sort:oldest">Oldest first</option>
+              </optgroup>
             </select>
           </div>
 
@@ -1468,13 +1561,6 @@ export default function VillaBookings() {
         }
       >
         <form id="inline-villa-guest-form" onSubmit={handleSaveInlineGuest} className="space-y-4">
-          {inlineGuestError && (
-            <AlertBanner
-              variant="error"
-              message={inlineGuestError}
-              onDismiss={() => setInlineGuestError("")}
-            />
-          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold mb-1">Full Name *</label>
@@ -1589,9 +1675,6 @@ export default function VillaBookings() {
         }
       >
         <form id="edit-stay-form" onSubmit={handleSaveEdit} className="space-y-4">
-          {editError && (
-            <AlertBanner variant="error" message={editError} onDismiss={() => setEditError("")} />
-          )}
           <div>
             <label className="block text-xs font-semibold mb-1">Accommodation Unit *</label>
             <select
@@ -1716,7 +1799,9 @@ export default function VillaBookings() {
                     !actionReason.trim()) ||
                   (actionModal.targetStatus === "Checked In" &&
                     Number(actionModal.booking.invoice_paid ?? 0) + 0.01 <
-                      Number(((Number(actionModal.booking.invoice_total ?? actionModal.booking.total_amount ?? 0)) / 2).toFixed(2)))
+                      Number(((Number(actionModal.booking.invoice_total ?? actionModal.booking.total_amount ?? 0)) / 2).toFixed(2))) ||
+                  (actionModal.targetStatus === "Checked Out" &&
+                    (checkoutSummaryLoading || Number(checkoutSummary?.remaining_balance ?? actionModal.booking.invoice_balance_due ?? 0) > 0.009))
                 }
                 onClick={() =>
                   handleConfirmStatusChange(
@@ -1739,13 +1824,6 @@ export default function VillaBookings() {
       >
         {actionModal && (
           <div className="space-y-4">
-            {actionError && (
-              <AlertBanner
-                variant="error"
-                message={actionError}
-                onDismiss={() => setActionError("")}
-              />
-            )}
 
             {actionModal.targetStatus === "Checked In" && (() => {
               const totalStay = Number(actionModal.booking.invoice_total ?? actionModal.booking.total_amount ?? 0);
@@ -1782,7 +1860,7 @@ export default function VillaBookings() {
                     <AlertBanner
                       variant="error"
                       title="50% Pre-Stay Payment Required"
-                      message={`At least half (${villaMoney(halfRequired)}) must be paid in Invoices before the guest checks in to stay at the unit.`}
+                      message={`At least half (${villaMoney(halfRequired)}) must be paid on this page before the guest checks in.`}
                     />
                   ) : (
                     <AlertBanner
@@ -1806,9 +1884,12 @@ export default function VillaBookings() {
                     const serviceTotal = Number(summary?.service_total ?? 0);
                     const lateFee = Number(summary?.late_checkout_fee ?? 0);
                     const taxAmount = Number(summary?.tax_amount ?? 0);
+                    const finalInvoiceTotal = Number(summary?.total_amount ?? actionModal.booking.invoice_total ?? 0);
                     const advancePayments = Number(summary?.advance_payments ?? actionModal.booking.invoice_paid ?? 0);
                     const netPaid = Number(summary?.net_paid ?? actionModal.booking.invoice_paid ?? 0);
                     const remainingBalance = Number(summary?.remaining_balance ?? actionModal.booking.invoice_balance_due ?? 0);
+                    const earlyCheckoutCredit = Number(summary?.early_checkout_credit ?? 0);
+                    const earlyCheckoutRefundDue = Number(summary?.early_checkout_refund_due ?? 0);
                     const isLate = Boolean(summary?.is_late_checkout);
                     const feeConfigured = Boolean(summary?.late_fee_configured);
                     return (
@@ -1848,6 +1929,16 @@ export default function VillaBookings() {
                             <span>Applicable Tax (GST {summary?.tax_rate ?? "18.00"}%):</span>
                             <span className="font-semibold tabular-nums">{villaMoney(taxAmount)}</span>
                           </div>
+                          {earlyCheckoutCredit > 0 && (
+                            <div className="flex justify-between text-amber-800 dark:text-amber-300">
+                              <span>Early Checkout Credit ({summary?.early_checkout_nights} unused night{summary?.early_checkout_nights === 1 ? "" : "s"}):</span>
+                              <span className="font-semibold tabular-nums">−{villaMoney(earlyCheckoutCredit)}</span>
+                            </div>
+                          )}
+                          <div className="flex justify-between border-t border-stone-100 dark:border-stone-800 pt-1.5 font-semibold">
+                            <span>Final Invoice Total:</span>
+                            <span className="tabular-nums">{villaMoney(finalInvoiceTotal)}</span>
+                          </div>
                           <div className="flex justify-between border-t border-stone-100 dark:border-stone-800 pt-1.5">
                             <span>Advance Payments:</span>
                             <span className="font-semibold tabular-nums">{villaMoney(advancePayments)}</span>
@@ -1875,8 +1966,33 @@ export default function VillaBookings() {
                           <AlertBanner
                             variant="warning"
                             title="Unsettled Balance"
-                            message="This stay still has an open invoice balance. Ensure settlement is handled on the Invoices tab if required."
+                            message="Settle the remaining invoice balance here before checking out and releasing the unit."
                           />
+                        )}
+                        {earlyCheckoutRefundDue > 0 && (
+                          <AlertBanner
+                            variant="info"
+                            title="Early Checkout Refund Available"
+                            message={`${villaMoney(earlyCheckoutRefundDue)} is refundable for unused nights. After confirming checkout, the invoice opens with the suggested refund amount and refund controls.`}
+                          />
+                        )}
+                        {remainingBalance > 0 && actionModal.booking.invoice_id && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const booking = {
+                                ...actionModal.booking,
+                                invoice_total: checkoutSummary?.total_amount ?? actionModal.booking.invoice_total,
+                                invoice_paid: netPaid,
+                                invoice_balance_due: remainingBalance,
+                              };
+                              setActionModal(null);
+                              openPaymentModal(booking, "checkout");
+                            }}
+                            className="inline-flex items-center gap-2 rounded-lg bg-amber-500 px-3 py-2 text-xs font-bold text-stone-950 hover:bg-amber-400"
+                          >
+                            <CreditCard size={14} /> Pay Balance {villaMoney(remainingBalance)}
+                          </button>
                         )}
                       </>
                     );
@@ -1985,6 +2101,49 @@ export default function VillaBookings() {
         )}
       </Modal>
 
+      {/* INLINE STAY PAYMENT */}
+      <Modal
+        isOpen={Boolean(paymentTarget)}
+        onClose={() => !paymentSubmitting && setPaymentTarget(null)}
+        title={paymentTarget ? `Record Payment · ${paymentTarget.booking.booking_number}` : "Record Payment"}
+        subtitle={paymentTarget ? `${paymentTarget.booking.guest_name} · ${paymentTarget.booking.unit_name}` : ""}
+        size="sm"
+        footer={
+          <div className="flex items-center justify-end gap-2.5 w-full">
+            <button type="button" disabled={paymentSubmitting} onClick={() => setPaymentTarget(null)} className={BUTTON_VARIANTS.secondary}>Cancel</button>
+            <button type="submit" form="villa-inline-payment-form" disabled={paymentSubmitting} className={BUTTON_VARIANTS.primary}>
+              {paymentSubmitting ? "Recording..." : "Record Payment"}
+            </button>
+          </div>
+        }
+      >
+        {paymentTarget && (
+          <form id="villa-inline-payment-form" onSubmit={handleReceivePayment} className="space-y-4">
+            <div className="rounded-xl border border-stone-200 dark:border-stone-800 p-3 text-sm">
+              <div className="flex justify-between"><span className="text-stone-500">Invoice total</span><strong>{villaMoney(paymentTarget.booking.invoice_total ?? paymentTarget.booking.total_amount)}</strong></div>
+              <div className="mt-1 flex justify-between"><span className="text-stone-500">Paid</span><strong>{villaMoney(paymentTarget.booking.invoice_paid)}</strong></div>
+              <div className="mt-1 flex justify-between border-t border-stone-100 pt-2 dark:border-stone-800"><span className="text-stone-500">Balance due</span><strong className="text-rose-600 dark:text-rose-400">{villaMoney(paymentTarget.booking.invoice_balance_due)}</strong></div>
+            </div>
+            {paymentTarget.afterPayment === "checkin" && (
+              <AlertBanner variant="info" title="Pre-stay advance" message={`At least ${villaMoney(Number(((Number(paymentTarget.booking.invoice_total ?? paymentTarget.booking.total_amount ?? 0)) / 2).toFixed(2)))} must be paid before check-in.`} />
+            )}
+            <label className="block text-xs font-semibold">Amount
+              <input type="number" min="0.01" max={Number(paymentTarget.booking.invoice_balance_due || 0)} step="0.01" required value={paymentForm.amount} onChange={(e) => setPaymentForm({ ...paymentForm, amount: e.target.value })} className={`${INPUT_STYLES.base} mt-1`} />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block text-xs font-semibold">Method
+                <select value={paymentForm.method} onChange={(e) => setPaymentForm({ ...paymentForm, method: e.target.value })} className={`${INPUT_STYLES.select} mt-1`}>
+                  <option>UPI</option><option>Card</option><option>Net Banking</option><option>Cash</option>
+                </select>
+              </label>
+              <label className="block text-xs font-semibold">Reference (optional)
+                <input value={paymentForm.reference} onChange={(e) => setPaymentForm({ ...paymentForm, reference: e.target.value })} className={`${INPUT_STYLES.base} mt-1`} placeholder="Transaction ID" />
+              </label>
+            </div>
+          </form>
+        )}
+      </Modal>
+
       {/* STAY DETAILS MODAL */}
       <Modal
         isOpen={Boolean(detailBooking)}
@@ -2000,18 +2159,20 @@ export default function VillaBookings() {
           detailBooking && (
             <div className="flex flex-wrap items-center justify-between gap-2 w-full">
               <div className="flex flex-wrap items-center gap-1.5">
-                {detailBooking.invoice_number && (
+                {detailBooking.invoice_number && Number(detailBooking.invoice_balance_due || 0) > 0 && (
                   <button
                     type="button"
                     onClick={() => {
-                      const inv = detailBooking.invoice_number;
+                      const booking = detailBooking;
                       setDetailBooking(null);
-                      navigate(`/villas/invoices?search=${inv}`);
+                      if (Number(booking.invoice_balance_due || 0) > 0) {
+                        openPaymentModal(booking);
+                      }
                     }}
                     className={`${BUTTON_VARIANTS.secondary} !px-2.5 !py-1.5 text-xs`}
                   >
-                    <FileText size={13} />
-                    <span>Invoice</span>
+                    <CreditCard size={13} />
+                    <span>Record Payment</span>
                   </button>
                 )}
                 <button

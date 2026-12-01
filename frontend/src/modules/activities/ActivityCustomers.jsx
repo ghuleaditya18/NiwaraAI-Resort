@@ -305,7 +305,6 @@ export default function ActivityCustomers() {
     <div className="space-y-4">
       <PageHeader
         title="Customers"
-        description="Shared NewaraAI guest & customer directory with activity participation history and spend tracking."
         actions={
           <button type="button" onClick={openCreate} className={BUTTON_VARIANTS.primary}>
             <UserPlus size={16} />

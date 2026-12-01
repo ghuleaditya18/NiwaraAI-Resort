@@ -87,6 +87,7 @@ export const transportApi = {
 
   // Invoices & Payments
   invoices: (params) => api.get(`${base}/invoices`, { params }),
+  invoiceDetail: (id) => api.get(`${base}/invoices/${id}`),
   createInvoice: (data) => api.post(`${base}/invoices`, data),
   recordPayment: (invoiceId, data) => api.post(`${base}/invoices/${invoiceId}/payments`, data),
   downloadInvoicePdf: async (id) => {

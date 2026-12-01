@@ -85,8 +85,7 @@ export default function TransportReports() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Transport Operational Reports"
-        description="Analyze fleet utilization, driver activity, trip completions, maintenance costs, fuel expenses, and revenue."
+        title="Reports"
         actions={
           <button type="button" onClick={handleExportCsv} className={BUTTON_VARIANTS.primary}>
             <Download size={15} /> Export CSV

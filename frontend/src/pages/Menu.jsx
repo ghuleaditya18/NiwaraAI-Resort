@@ -806,7 +806,6 @@ export default function Menu() {
       {/* A1 Standard PageHeader */}
       <PageHeader
         title="Menu Management"
-        description="Manage menu items, categories and availability."
         actions={
           <div className="flex flex-wrap gap-2">
             <button

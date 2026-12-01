@@ -641,9 +641,9 @@ export default function SpaInvoices() {
   }, [bookingSubtotal, gstRate]);
 
   const calculatedGrandTotal = useMemo(() => {
-    const discount = Number(discountAmount) || 0;
+    const discount = Math.max(Number(discountAmount) || 0, Number(selectedBookingData?.discount_amount || 0));
     return Math.max(0, bookingSubtotal + calculatedGstAmount - discount);
-  }, [bookingSubtotal, calculatedGstAmount, discountAmount]);
+  }, [bookingSubtotal, calculatedGstAmount, discountAmount, selectedBookingData]);
 
   const handleGenerateInvoice = async (e) => {
     e.preventDefault();
@@ -1309,7 +1309,12 @@ export default function SpaInvoices() {
                 ) : (
                   <select
                     value={selectedBookingId}
-                    onChange={(e) => setSelectedBookingId(e.target.value)}
+                    onChange={(e) => {
+                      const bookingId = e.target.value;
+                      setSelectedBookingId(bookingId);
+                      const booking = completedBookings.find((item) => Number(item.id) === Number(bookingId));
+                      setDiscountAmount(String(booking?.discount_amount || 0));
+                    }}
                     required
                     className="w-full rounded-xl border border-stone-200 dark:border-stone-800 bg-stone-50/50 dark:bg-stone-900/50 px-3 py-2 text-xs sm:text-sm outline-none focus:border-[#F59E0B] focus:ring-1 focus:ring-[#F59E0B]"
                   >
@@ -1349,7 +1354,10 @@ export default function SpaInvoices() {
                       {selectedBookingData.booking_services?.map((svc) => (
                         <div key={svc.id} className="flex justify-between text-stone-700 dark:text-stone-300">
                           <span>
-                            {svc.service_name} × {svc.quantity} ({svc.duration_minutes}m)
+                            {svc.service_name} ? {svc.quantity} ({svc.duration_minutes}m)
+                            <span className="block text-[11px] text-stone-500">
+                              {svc.therapist_name || selectedBookingData.therapist_name} ? {formatTimeRange12Hour(svc.start_time, svc.end_time)}
+                            </span> × {svc.quantity} ({svc.duration_minutes}m)
                           </span>
                           <span className="font-semibold text-stone-900 dark:text-white">
                             {formatCurrency(svc.subtotal)}
@@ -1407,10 +1415,10 @@ export default function SpaInvoices() {
                       {formatCurrency(calculatedGstAmount)}
                     </span>
                   </div>
-                  {Number(discountAmount) > 0 && (
+                  {Math.max(Number(discountAmount) || 0, Number(selectedBookingData?.discount_amount || 0)) > 0 && (
                     <div className="flex justify-between text-emerald-600">
-                      <span>Discount:</span>
-                      <span>-{formatCurrency(discountAmount)}</span>
+                      <span>Discount{Number(selectedBookingData?.discount_amount || 0) > 0 ? " (bundle minimum)" : ""}:</span>
+                      <span>-{formatCurrency(Math.max(Number(discountAmount) || 0, Number(selectedBookingData?.discount_amount || 0)))}</span>
                     </div>
                   )}
                   <div className="flex justify-between border-t border-stone-200 dark:border-stone-700 pt-1.5 font-bold text-sm text-stone-900 dark:text-white">

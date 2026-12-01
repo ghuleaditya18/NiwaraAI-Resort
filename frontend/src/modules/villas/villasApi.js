@@ -77,10 +77,22 @@ export const villasApi = {
     return response.data;
   },
   reports: (params) => api.get(`${base}/reports`, { params }),
+  exportReportCsv: async (params) => {
+    const response = await api.get(`${base}/reports/export`, { params, responseType: "blob" });
+    return response.data;
+  },
 };
 
 export function villaError(error) {
-  return error?.response?.data?.detail || error?.message || "The request could not be completed.";
+  const detail = error?.response?.data?.detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => item?.msg || String(item)).join(", ");
+  }
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail === "object") {
+    return detail.message || detail.error || "The request could not be completed.";
+  }
+  return error?.message || "The request could not be completed.";
 }
 
 export function villaMoney(value) {

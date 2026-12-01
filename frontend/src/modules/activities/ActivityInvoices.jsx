@@ -7,7 +7,10 @@ import {
   FilePlus2,
   FileText,
   IndianRupee,
+  MessageCircle,
+  Printer,
   Search,
+  Share2,
   Trash2,
   Wallet,
 } from "lucide-react";
@@ -23,6 +26,7 @@ import { useNotification } from "../../context/NotificationContext";
 import { BUTTON_VARIANTS, CARD_STYLES, INPUT_STYLES } from "../../utils/themeTokens";
 import VillaDataTable from "../villas/VillaDataTable";
 import {
+  actDate,
   actDateTime,
   actError,
   activitiesApi,
@@ -31,7 +35,28 @@ import {
 } from "./activitiesApi";
 
 const PAYMENT_METHODS = ["Cash", "UPI", "Card", "Net Banking"];
-const PAYMENT_TYPES = ["Advance", "Partial", "Full"];
+const PAYMENT_TYPES = ["Full"];
+
+const activityInvoiceFilename = (invoice) =>
+  `${String(invoice?.invoice_number || `activity-invoice-${invoice?.id || "document"}`).replace(/[\\/:*?"<>|]/g, "-")}.pdf`;
+
+const getWhatsAppNumber = (phone) => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  if (/^[6-9]\d{9}$/.test(digits)) return `91${digits}`;
+  if (/^91[6-9]\d{9}$/.test(digits)) return digits;
+  return null;
+};
+
+const activityInvoiceShareText = (invoice) =>
+  `Activity Invoice ${invoice.invoice_number}\n` +
+  `Booking Reference: ${invoice.booking_number || "—"}\n` +
+  `Activity: ${invoice.activity_name || "Activity"}\n` +
+  `Customer: ${invoice.customer_name}\n` +
+  `Total: ${actMoney(invoice.total_amount)}\n` +
+  `Paid: ${actMoney(invoice.paid_amount)}\n` +
+  `Balance Due: ${actMoney(invoice.balance_due)}\n` +
+  `Payment Status: ${invoice.payment_status}\n\n` +
+  "Thank you for choosing us.";
 
 function savePdfBlob(blob, filename) {
   const pdfBlob =
@@ -42,10 +67,11 @@ function savePdfBlob(blob, filename) {
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
+  link.style.display = "none";
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
 export default function ActivityInvoices() {
@@ -86,11 +112,12 @@ export default function ActivityInvoices() {
     reference_number: "",
   });
   const [payError, setPayError] = useState("");
-  const [payFieldError, setPayFieldError] = useState("");
   const [paying, setPaying] = useState(false);
 
   // Detail Modal
   const [detailInvoice, setDetailInvoice] = useState(null);
+  const [detailPdf, setDetailPdf] = useState(null);
+  const [detailPdfLoading, setDetailPdfLoading] = useState(false);
 
   // Selection & Clear/Delete Modals
   const [selectedIds, setSelectedIds] = useState(() => new Set());
@@ -118,7 +145,7 @@ export default function ActivityInvoices() {
       setTotalPages(invRes.data?.total_pages ?? 1);
 
       const allBk = bkRes.data?.items || [];
-      setUnbilledBookings(allBk.filter((b) => !b.invoice_id && b.status !== "Cancelled"));
+      setUnbilledBookings(allBk.filter((b) => !b.invoice_id && b.status === "Confirmed"));
     } catch (err) {
       setPageError(actError(err));
     } finally {
@@ -166,7 +193,7 @@ export default function ActivityInvoices() {
     setPayForm({
       amount: String(inv.balance_due ?? ""),
       payment_method: "UPI",
-      payment_type: Number(inv.paid_amount || 0) === 0 ? "Advance" : "Full",
+      payment_type: "Full",
       reference_number: "",
     });
   };
@@ -175,19 +202,18 @@ export default function ActivityInvoices() {
     e.preventDefault();
     if (!payTarget) return;
     setPayError("");
-    setPayFieldError("");
     const amt = Number(payForm.amount);
     if (!Number.isFinite(amt) || amt <= 0) {
-      setPayFieldError("Enter a payment amount greater than zero.");
+      setPayError("Enter a payment amount greater than zero.");
       return;
     }
     if (amt > Number(payTarget.balance_due)) {
-      setPayFieldError(`Amount cannot exceed the balance due (${actMoney(payTarget.balance_due)}).`);
+      setPayError(`Amount cannot exceed the balance due (${actMoney(payTarget.balance_due)}).`);
       return;
     }
     setPaying(true);
     try {
-      const res = await activitiesApi.recordPayment(payTarget.id, {
+      await activitiesApi.recordPayment(payTarget.id, {
         amount: Number(amt.toFixed(2)),
         payment_method: payForm.payment_method,
         payment_type: payForm.payment_type,
@@ -196,9 +222,7 @@ export default function ActivityInvoices() {
       showSuccess(`Recorded ${actMoney(amt)} payment on ${payTarget.invoice_number}.`);
       setPayTarget(null);
       await loadData();
-      if (detailInvoice?.id === payTarget.id && res.data?.invoice) {
-        setDetailInvoice(res.data.invoice);
-      }
+      if (detailInvoice?.id === payTarget.id) await openDetail(payTarget.id);
     } catch (err) {
       setPayError(actError(err));
     } finally {
@@ -220,8 +244,90 @@ export default function ActivityInvoices() {
     try {
       const res = await activitiesApi.invoiceDetail(id);
       setDetailInvoice(res.data);
+      setDetailPdf(null);
+      setDetailPdfLoading(true);
+      const blob = await activitiesApi.downloadInvoicePdf(id);
+      setDetailPdf({
+        invoiceId: id,
+        blob: blob instanceof Blob && blob.type === "application/pdf"
+          ? blob
+          : new Blob([blob], { type: "application/pdf" }),
+      });
     } catch (err) {
       showError(actError(err));
+    } finally {
+      setDetailPdfLoading(false);
+    }
+  };
+
+  const downloadDetailPdf = () => {
+    if (!detailInvoice || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)) return;
+    savePdfBlob(detailPdf.blob, activityInvoiceFilename(detailInvoice));
+    showSuccess(`Downloaded ${activityInvoiceFilename(detailInvoice)}.`);
+  };
+
+  const printDetailPdf = () => {
+    if (!detailInvoice || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)) return;
+    const printWindow = window.open("about:blank", "_blank");
+    if (!printWindow) {
+      downloadDetailPdf();
+      showError("The browser blocked the print window, so the invoice was downloaded instead.");
+      return;
+    }
+    const url = URL.createObjectURL(detailPdf.blob);
+    printWindow.location.href = url;
+    window.setTimeout(() => URL.revokeObjectURL(url), 120000);
+  };
+
+  const openDetailWhatsApp = () => {
+    if (!detailInvoice) return;
+    const phone = getWhatsAppNumber(detailInvoice.customer_phone);
+    if (!phone) {
+      showError("This customer does not have a valid Indian WhatsApp mobile number.");
+      return;
+    }
+    const text = activityInvoiceShareText(detailInvoice);
+    window.open(`https://wa.me/${phone}?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
+    showSuccess(`WhatsApp opened for ${detailInvoice.customer_name} with invoice details ready to send.`);
+  };
+
+  const shareDetailPdf = async () => {
+    if (!detailInvoice || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)) return;
+    const phone = getWhatsAppNumber(detailInvoice.customer_phone);
+    const file = new File([detailPdf.blob], activityInvoiceFilename(detailInvoice), { type: "application/pdf" });
+    const canShareFile = (() => {
+      try {
+        return (
+        typeof navigator.share === "function" &&
+        typeof navigator.canShare === "function" &&
+          navigator.canShare({ files: [file] })
+        );
+      } catch {
+        return false;
+      }
+    })();
+    if (canShareFile) {
+      try {
+        await navigator.share({
+          title: `Activity Invoice ${detailInvoice.invoice_number}`,
+          text: activityInvoiceShareText(detailInvoice),
+          files: [file],
+        });
+      } catch (err) {
+        if (err.name !== "AbortError") showError("Could not share the PDF. Download it to share manually.");
+      }
+      return;
+    }
+    downloadDetailPdf();
+    if (phone) {
+      window.open(
+        `https://wa.me/${phone}?text=${encodeURIComponent(activityInvoiceShareText(detailInvoice))}`,
+        "_blank",
+        "noopener,noreferrer"
+      );
+      showSuccess("Invoice PDF downloaded and WhatsApp opened. Attach the PDF and send it to the customer.");
+    } else {
+      showError("Invoice PDF downloaded. The customer does not have a valid WhatsApp number to open a chat.");
     }
   };
 
@@ -380,7 +486,7 @@ export default function ActivityInvoices() {
           >
             <Eye size={15} />
           </button>
-          {Number(inv.balance_due || 0) > 0 && (
+          {Number(inv.balance_due || 0) > 0 && inv.booking_status === "Confirmed" && (
             <button
               type="button"
               onClick={() => openPayModal(inv)}
@@ -416,8 +522,7 @@ export default function ActivityInvoices() {
   return (
     <div className="space-y-4">
       <PageHeader
-        title="Activity Invoices & Payments"
-        description="Generate GST invoices from activity bookings, collect Advance/Partial/Full payments, and download PDF receipts."
+        title="Invoices · Full Payment Required"
         actions={
           <button type="button" onClick={() => setGenOpen(true)} className={BUTTON_VARIANTS.primary}>
             <FilePlus2 size={15} />
@@ -570,15 +675,11 @@ export default function ActivityInvoices() {
             <label className="mb-1 block text-xs font-bold">Amount (₹) *</label>
             <input
               type="number"
-              min="0.01"
-              step="0.01"
-              required
               value={payForm.amount}
-              onChange={(e) => { setPayForm({ ...payForm, amount: e.target.value }); setPayFieldError(""); }}
-              aria-invalid={Boolean(payFieldError)}
-              className={`${INPUT_STYLES.base} ${payFieldError ? "border-red-500" : ""}`}
+              readOnly
+              className={INPUT_STYLES.base}
             />
-            {payFieldError && <p className="mt-1 text-xs text-red-600 dark:text-red-400">{payFieldError}</p>}
+            <p className="mt-1 text-[11px] text-stone-500">Activity bookings are settled in one full payment; installments are not supported.</p>
           </div>
           <div className="grid grid-cols-2 gap-2.5">
             <div>
@@ -628,76 +729,130 @@ export default function ActivityInvoices() {
       {/* INVOICE DETAIL MODAL */}
       <Modal
         isOpen={Boolean(detailInvoice)}
-        onClose={() => setDetailInvoice(null)}
+        onClose={() => { setDetailInvoice(null); setDetailPdf(null); }}
         title={`Invoice ${detailInvoice?.invoice_number || ""}`}
-        size="md"
+        size="lg"
       >
         {detailInvoice && (
-          <div className="space-y-4 text-xs">
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-2.5">
-                <span className="text-[10px] uppercase text-stone-500 font-bold">Customer</span>
-                <p className="mt-0.5 font-semibold">{detailInvoice.customer_name}</p>
+          <div className="max-h-[72vh] overflow-y-auto space-y-4 text-xs pr-1">
+            <div className="flex items-center justify-between rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] bg-stone-50 dark:bg-[#151D29] p-3">
+              <div className="flex items-center gap-2.5">
+                <div className="rounded-lg bg-amber-100 dark:bg-amber-950/40 p-2 text-amber-700 dark:text-amber-300"><FileText size={17} /></div>
+                <div>
+                  <p className="font-bold text-sm">Activity Invoice {detailInvoice.invoice_number}</p>
+                  <p className="text-[11px] text-stone-500">Created {actDateTime(detailInvoice.created_at)}</p>
+                </div>
               </div>
-              <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-2.5">
-                <span className="text-[10px] uppercase text-stone-500 font-bold">Total</span>
-                <p className="mt-0.5 font-bold">{actMoney(detailInvoice.total_amount)}</p>
+              <StatusBadge status={detailInvoice.payment_status} size="sm" />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] p-3">
+                <p className="mb-1 text-[10px] uppercase tracking-wide font-bold text-stone-500">Billed To</p>
+                <p className="font-bold">{detailInvoice.customer_name || "Guest"}</p>
+                {detailInvoice.customer_phone && <p className="mt-0.5 text-stone-500">Phone: {detailInvoice.customer_phone}</p>}
+                {detailInvoice.customer_email && <p className="mt-0.5 text-stone-500 break-all">Email: {detailInvoice.customer_email}</p>}
               </div>
-              <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-2.5">
-                <span className="text-[10px] uppercase text-stone-500 font-bold">Paid</span>
-                <p className="mt-0.5 font-bold text-emerald-600">{actMoney(detailInvoice.paid_amount)}</p>
-              </div>
-              <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-2.5">
-                <span className="text-[10px] uppercase text-stone-500 font-bold">Balance Due</span>
-                <p className="mt-0.5 font-bold">{actMoney(detailInvoice.balance_due)}</p>
+              <div className="rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] p-3">
+                <p className="mb-1 text-[10px] uppercase tracking-wide font-bold text-stone-500">Booking Reference</p>
+                <p className="font-bold">{detailInvoice.booking_number || "—"}</p>
+                <p className="mt-0.5 text-stone-600 dark:text-stone-300">{detailInvoice.activity_name || "Activity"}</p>
+                <p className="mt-0.5 text-stone-500">
+                  {detailInvoice.activity_date ? actDate(detailInvoice.activity_date) : "Date not recorded"}
+                  {detailInvoice.activity_start_time ? ` · ${detailInvoice.activity_start_time}` : ""}
+                  {detailInvoice.activity_end_time ? `–${detailInvoice.activity_end_time}` : ""}
+                </p>
+                {detailInvoice.resource_name && <p className="mt-0.5 text-stone-500">Resource: {detailInvoice.resource_name}</p>}
               </div>
             </div>
 
-            <div className="divide-y divide-[#E5E9F0] dark:divide-[#1E293B] rounded-xl border border-[#E5E9F0] dark:border-[#1E293B]">
-              {(detailInvoice.payments || []).length === 0 ? (
-                <p className="p-4 text-center text-stone-500">No payments recorded yet.</p>
-              ) : (
-                detailInvoice.payments.map((p) => (
-                  <div key={p.id} className="flex items-center justify-between p-2.5">
-                    <div>
-                      <span className="font-semibold">{p.payment_method} ({p.payment_type})</span>
-                      {p.reference_number && <span className="ml-2 text-stone-500">Ref: {p.reference_number}</span>}
-                      <p className="text-[11px] text-stone-500">{actDateTime(p.paid_at)}</p>
-                    </div>
-                    <span className="font-bold">{actMoney(p.amount)}</span>
+            <section>
+              <h4 className="mb-2 text-[10px] uppercase tracking-wide font-bold text-stone-500">Activity Details</h4>
+              <div className="overflow-x-auto rounded-xl border border-[#E5E9F0] dark:border-[#1E293B]">
+                <table className="w-full min-w-[560px] text-left">
+                  <thead className="bg-stone-50 dark:bg-[#151D29] text-[10px] uppercase text-stone-500">
+                    <tr>
+                      <th className="px-3 py-2 font-bold">Activity / Service</th>
+                      <th className="px-3 py-2 font-bold">Type</th>
+                      <th className="px-3 py-2 text-right font-bold">Qty</th>
+                      <th className="px-3 py-2 text-right font-bold">Unit Price</th>
+                      <th className="px-3 py-2 text-right font-bold">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr className="border-t border-[#E5E9F0] dark:border-[#1E293B]">
+                      <td className="px-3 py-3 font-semibold">{detailInvoice.activity_name || "Activity Booking"}</td>
+                      <td className="px-3 py-3 text-stone-500">{detailInvoice.booking_type ? bookingTypeLabel(detailInvoice.booking_type) : "Activity"}</td>
+                      <td className="px-3 py-3 text-right tabular-nums">{detailInvoice.pricing_method === "per_person" ? Number(detailInvoice.participant_count || 1) : 1}</td>
+                      <td className="px-3 py-3 text-right tabular-nums">
+                        {actMoney(Number(detailInvoice.subtotal || 0) / (detailInvoice.pricing_method === "per_person" ? Math.max(1, Number(detailInvoice.participant_count || 1)) : 1))}
+                      </td>
+                      <td className="px-3 py-3 text-right font-semibold tabular-nums">{actMoney(detailInvoice.subtotal)}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <div className="grid grid-cols-1 sm:grid-cols-[1fr_280px] gap-3">
+              <div className="rounded-xl border border-[#E5E9F0] dark:border-[#1E293B] p-3">
+                <h4 className="mb-2 text-[10px] uppercase tracking-wide font-bold text-stone-500">Payment History ({(detailInvoice.payments || []).length})</h4>
+                {(detailInvoice.payments || []).length === 0 ? (
+                  <p className="py-2 text-stone-500">No payments recorded yet.</p>
+                ) : (
+                  <div className="space-y-2">
+                    {detailInvoice.payments.map((payment) => (
+                      <div key={payment.id} className="flex items-center justify-between gap-3 rounded-lg bg-stone-50 dark:bg-[#151D29] p-2.5">
+                        <div className="min-w-0">
+                          <p className="font-semibold">{payment.payment_method} ({payment.payment_type || "Full"})</p>
+                          <p className="text-[10px] text-stone-500">{actDateTime(payment.paid_at)}{payment.reference_number ? ` · Ref ${payment.reference_number}` : ""}</p>
+                        </div>
+                        <p className="shrink-0 font-bold text-emerald-600">{actMoney(payment.amount)}</p>
+                      </div>
+                    ))}
                   </div>
-                ))
-              )}
+                )}
+              </div>
+              <div className="rounded-xl bg-stone-50 dark:bg-[#151D29] p-3 space-y-1.5">
+                <div className="flex justify-between"><span>Subtotal</span><strong>{actMoney(detailInvoice.subtotal)}</strong></div>
+                <div className="flex justify-between text-stone-500"><span>GST ({Number(detailInvoice.gst_rate || 0).toFixed(2)}%)</span><span>{actMoney(detailInvoice.gst_amount)}</span></div>
+                <div className="flex justify-between border-t border-[#E5E9F0] dark:border-[#1E293B] pt-1.5 text-sm"><strong>Total Amount</strong><strong>{actMoney(detailInvoice.total_amount)}</strong></div>
+                <div className="flex justify-between text-emerald-700 dark:text-emerald-400"><strong>Paid Amount</strong><strong>{actMoney(detailInvoice.paid_amount)}</strong></div>
+                <div className="flex justify-between font-bold text-amber-700 dark:text-amber-300"><span>Outstanding Balance</span><span>{actMoney(detailInvoice.balance_due)}</span></div>
+              </div>
             </div>
 
-            <div className="flex justify-end gap-2">
-              {Number(detailInvoice.balance_due || 0) > 0 && (
-                <button
-                  type="button"
-                  onClick={() => openPayModal(detailInvoice)}
-                  className={BUTTON_VARIANTS.primary}
-                >
-                  Collect Payment
+            {detailPdfLoading && <p className="text-[11px] text-stone-500">Preparing invoice PDF…</p>}
+            {!detailPdfLoading && Number(detailPdf?.invoiceId) !== Number(detailInvoice.id) && (
+              <AlertBanner variant="warning" message="The invoice details are available, but its PDF could not be prepared. Close and reopen this invoice to try again." />
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E5E9F0] dark:border-[#1E293B] pt-3">
+              <div className="flex flex-wrap gap-2">
+                <button type="button" disabled={detailPdfLoading || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)} onClick={downloadDetailPdf} className={BUTTON_VARIANTS.secondary}>
+                  <Download size={14} /> Download
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => handleDownloadPdf(detailInvoice)}
-                className={BUTTON_VARIANTS.secondary}
-              >
-                <Download size={14} />
-                <span>Download PDF</span>
-              </button>
-              {detailInvoice.payment_status === "Pending" && (
-                <button
-                  type="button"
-                  onClick={() => setDeleteTarget(detailInvoice)}
-                  className={BUTTON_VARIANTS.danger}
-                >
-                  <Trash2 size={14} />
-                  <span>Clear Invoice</span>
+                <button type="button" disabled={detailPdfLoading || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)} onClick={printDetailPdf} className={BUTTON_VARIANTS.secondary}>
+                  <Printer size={14} /> Print
                 </button>
-              )}
+                <button type="button" onClick={openDetailWhatsApp} className={BUTTON_VARIANTS.secondary}>
+                  <MessageCircle size={14} /> WhatsApp
+                </button>
+                <button type="button" disabled={detailPdfLoading || Number(detailPdf?.invoiceId) !== Number(detailInvoice.id)} onClick={shareDetailPdf} className={BUTTON_VARIANTS.secondary}>
+                  <Share2 size={14} /> Share PDF
+                </button>
+              </div>
+              <div className="flex gap-2">
+                {Number(detailInvoice.balance_due || 0) > 0 && detailInvoice.booking_status === "Confirmed" && (
+                  <button type="button" onClick={() => openPayModal(detailInvoice)} className={BUTTON_VARIANTS.primary}>Collect Payment</button>
+                )}
+                {detailInvoice.payment_status === "Pending" && (
+                  <button type="button" onClick={() => setDeleteTarget(detailInvoice)} className={BUTTON_VARIANTS.danger}>
+                    <Trash2 size={14} /> Clear Invoice
+                  </button>
+                )}
+                <button type="button" onClick={() => { setDetailInvoice(null); setDetailPdf(null); }} className={BUTTON_VARIANTS.success}>Close</button>
+              </div>
             </div>
           </div>
         )}

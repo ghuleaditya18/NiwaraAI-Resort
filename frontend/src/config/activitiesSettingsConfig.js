@@ -3,7 +3,7 @@
  */
 
 export const ACTIVITIES_ABOUT_CONFIG = {
-  applicationName: "NewaraAI",
+  applicationName: "NiwaraAI",
   version: "1.0.0",
   modules: "Restaurant Management, Spa & Wellness, Villas & Units, Packages, Activities Management",
   timezone: "Asia/Kolkata (IST)",
@@ -11,7 +11,7 @@ export const ACTIVITIES_ABOUT_CONFIG = {
   bookingLifecycle: "Pending -> Confirmed -> Completed",
   alternateStatuses: "Cancelled (requires reason), No Show",
   loginRoute: "/login/activities",
-  copyright: "© 2026 NewaraAI Hospitality Platform",
+  copyright: "© 2026 NiwaraAI Hospitality Platform",
 };
 
 export const ACTIVITIES_HELP_SECTIONS = [

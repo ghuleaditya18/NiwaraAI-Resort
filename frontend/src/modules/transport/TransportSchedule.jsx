@@ -145,7 +145,7 @@ export default function TransportSchedule() {
           </select>
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className={`${INPUT_STYLES.select} !w-auto min-w-[130px] !py-1.5 text-xs`}>
             <option value="">All Statuses</option>
-            {["Pending", "Confirmed", "Assigned", "Driver En Route", "In Progress", "Completed", "Cancelled", "No Show"].map((s) => (
+            {["Assigned", "Driver En Route", "Picked", "Completed"].map((s) => (
               <option key={s} value={s}>{s}</option>
             ))}
           </select>

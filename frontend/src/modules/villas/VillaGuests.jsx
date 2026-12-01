@@ -1,18 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
-  Archive,
   CalendarPlus,
   Edit3,
   Eye,
   Mail,
   MapPin,
   Phone,
-  Power,
   Search,
   Sparkles,
   Trash2,
-  UserCheck,
   UserPlus,
   Users,
   Wallet,
@@ -32,7 +29,7 @@ import {
 } from "../../utils/themeTokens";
 import { validateEmailAddress, validateMobileNumber } from "../../utils/validation";
 import VillaDataTable from "./VillaDataTable";
-import { villaDate, villaDateWithTime, villaError, villaMoney, villasApi } from "./villasApi";
+import { villaDateWithTime, villaError, villaMoney, villasApi } from "./villasApi";
 
 const INITIAL_FORM = {
   full_name: "",
@@ -44,7 +41,6 @@ const INITIAL_FORM = {
   country: "India",
   preferences: "",
   notes: "",
-  is_active: true,
 };
 
 function validateGuestForm(form) {
@@ -69,7 +65,6 @@ export default function VillaGuests() {
   const [guests, setGuests] = useState([]);
   const [summary, setSummary] = useState({
     total_guests: 0,
-    active_guests: 0,
     repeat_guests: 0,
     outstanding_balance_total: "0.00",
   });
@@ -78,7 +73,6 @@ export default function VillaGuests() {
 
   const [searchInput, setSearchInput] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all");
   const [page, setPage] = useState(1);
   const pageSize = 10;
   const [totalRecords, setTotalRecords] = useState(0);
@@ -87,7 +81,6 @@ export default function VillaGuests() {
   const [formOpen, setFormOpen] = useState(false);
   const [editingGuest, setEditingGuest] = useState(null);
   const [form, setForm] = useState(INITIAL_FORM);
-  const [formError, setFormError] = useState("");
   const [fieldErrors, setFieldErrors] = useState({});
   const [saving, setSaving] = useState(false);
 
@@ -117,7 +110,6 @@ export default function VillaGuests() {
     try {
       const { data } = await villasApi.guests({
         search: searchQuery || undefined,
-        status: statusFilter === "all" ? undefined : statusFilter,
         page,
         page_size: pageSize,
       });
@@ -132,7 +124,7 @@ export default function VillaGuests() {
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, searchQuery, statusFilter]);
+  }, [page, pageSize, searchQuery]);
 
   useEffect(() => {
     loadGuests();
@@ -141,12 +133,11 @@ export default function VillaGuests() {
   useEffect(() => {
     setSelectedGuestIds(new Set());
     setBulkGuestFailures([]);
-  }, [searchQuery, statusFilter, page]);
+  }, [searchQuery, page]);
 
   const openCreateModal = () => {
     setEditingGuest(null);
     setForm(INITIAL_FORM);
-    setFormError("");
     setFieldErrors({});
     setFormOpen(true);
   };
@@ -163,9 +154,7 @@ export default function VillaGuests() {
       country: guest.country || "India",
       preferences: guest.preferences || "",
       notes: guest.notes || "",
-      is_active: guest.is_active ?? true,
     });
-    setFormError("");
     setFieldErrors({});
     setFormOpen(true);
   };
@@ -182,7 +171,6 @@ export default function VillaGuests() {
     const emailCheck = validateEmailAddress(form.email, { required: false });
 
     setSaving(true);
-    setFormError("");
     const payload = {
       full_name: form.full_name.trim(),
       phone: phoneCheck.normalized,
@@ -193,7 +181,6 @@ export default function VillaGuests() {
       country: form.country.trim() || "India",
       preferences: form.preferences.trim() || null,
       notes: form.notes.trim() || null,
-      is_active: Boolean(form.is_active),
     };
 
     try {
@@ -210,7 +197,8 @@ export default function VillaGuests() {
         openProfile(editingGuest.id);
       }
     } catch (err) {
-      setFormError(villaError(err));
+      const message = villaError(err);
+      showError(message, "Could Not Save Guest");
     } finally {
       setSaving(false);
     }
@@ -227,21 +215,6 @@ export default function VillaGuests() {
       setProfileOpen(false);
     } finally {
       setProfileLoading(false);
-    }
-  };
-
-  const handleToggleActive = async (guest) => {
-    try {
-      await villasApi.updateGuest(guest.id, { is_active: !guest.is_active });
-      showSuccess(
-        `${guest.full_name} marked as ${!guest.is_active ? "Active" : "Inactive"}.`
-      );
-      await loadGuests();
-      if (profileOpen && profileData?.id === guest.id) {
-        openProfile(guest.id);
-      }
-    } catch (err) {
-      showError(villaError(err));
     }
   };
 
@@ -373,28 +346,6 @@ export default function VillaGuests() {
       ),
     },
     {
-      key: "last_stay",
-      label: "Last Stay",
-      headerClassName: "!px-3",
-      cellClassName: "!px-3 whitespace-nowrap",
-      render: (guest) =>
-        guest.last_stay_date ? (
-          <div>
-            <div className="font-medium tabular-nums">
-              {villaDate(guest.last_stay_date)}
-            </div>
-            <div
-              className="text-[11px] text-[#64748B] dark:text-[#8A9AB2] truncate max-w-[140px]"
-              title={guest.last_stay_unit || guest.last_stay_number}
-            >
-              {guest.last_stay_unit || guest.last_stay_number}
-            </div>
-          </div>
-        ) : (
-          <span className="text-xs text-stone-400 italic">No stays yet</span>
-        ),
-    },
-    {
       key: "total_spending",
       label: "Total Spending",
       align: "right",
@@ -424,20 +375,6 @@ export default function VillaGuests() {
       },
     },
     {
-      key: "status",
-      label: "Status",
-      align: "center",
-      headerClassName: "!px-2.5",
-      cellClassName: "!px-2.5",
-      render: (guest) => (
-        <StatusBadge
-          status={guest.is_active ? "ACTIVE" : "INACTIVE"}
-          label={guest.is_active ? "Active" : "Inactive"}
-          size="sm"
-        />
-      ),
-    },
-    {
       key: "actions",
       label: "Actions",
       align: "right",
@@ -461,14 +398,6 @@ export default function VillaGuests() {
               className="rounded-lg p-1.5 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer"
             >
               <Edit3 size={15} />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleToggleActive(guest)}
-              title={guest.is_active ? "Archive / Deactivate Guest" : "Activate Guest"}
-              className="rounded-lg p-1.5 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition cursor-pointer"
-            >
-              {guest.is_active ? <Archive size={15} /> : <Power size={15} />}
             </button>
             <button
               type="button"
@@ -516,7 +445,7 @@ export default function VillaGuests() {
       )}
 
       {/* KPI SUMMARY CARDS */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 w-fit max-w-full">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 w-fit max-w-full">
         <StatCard
           compact
           title="Total Guests"
@@ -524,24 +453,6 @@ export default function VillaGuests() {
           description="Registered Villas guest profiles"
           icon={Users}
           color="amber"
-          active={statusFilter === "all"}
-          onClick={() => {
-            setStatusFilter("all");
-            setPage(1);
-          }}
-        />
-        <StatCard
-          compact
-          title="Active Profiles"
-          value={summary.active_guests ?? 0}
-          description="Eligible for new bookings"
-          icon={UserCheck}
-          color="emerald"
-          active={statusFilter === "active"}
-          onClick={() => {
-            setStatusFilter("active");
-            setPage(1);
-          }}
         />
         <StatCard
           compact
@@ -578,26 +489,12 @@ export default function VillaGuests() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <select
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              setPage(1);
-            }}
-            className={`${INPUT_STYLES.select} !w-auto min-w-[140px]`}
-          >
-            <option value="all">All Statuses</option>
-            <option value="active">Active Only</option>
-            <option value="inactive">Archived / Inactive</option>
-          </select>
-
-          {(searchInput || statusFilter !== "all") && (
+          {searchInput && (
             <button
               type="button"
               onClick={() => {
                 setSearchInput("");
                 setSearchQuery("");
-                setStatusFilter("all");
                 setPage(1);
               }}
               className={BUTTON_VARIANTS.secondary}
@@ -657,7 +554,7 @@ export default function VillaGuests() {
         }
         size="lg"
         footer={
-          <div className="flex items-center justify-end gap-2.5 w-full">
+          <div className="flex w-full items-center justify-end gap-2.5">
             <button
               type="button"
               onClick={() => setFormOpen(false)}
@@ -678,14 +575,6 @@ export default function VillaGuests() {
         }
       >
         <form id="villa-guest-form" onSubmit={handleSaveGuest} className="space-y-5">
-          {formError && (
-            <AlertBanner
-              variant="error"
-              message={formError}
-              onDismiss={() => setFormError("")}
-            />
-          )}
-
           <div>
             <h4 className="text-xs font-bold uppercase tracking-wider text-stone-500 dark:text-stone-400 mb-3">
               Basic Information
@@ -727,9 +616,7 @@ export default function VillaGuests() {
                   className={`${INPUT_STYLES.base} ${fieldErrors.phone ? "border-red-500 focus:border-red-500" : ""}`}
                 />
                 {fieldErrors.phone && <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{fieldErrors.phone}</p>}
-                <p className="mt-1 text-[11px] text-stone-500 dark:text-stone-400">
-                  10-digit mobile starting with 6, 7, 8, or 9.
-                </p>
+
               </div>
               <div>
                 <label className="block text-xs font-semibold text-stone-700 dark:text-stone-300 mb-1">
@@ -747,17 +634,6 @@ export default function VillaGuests() {
                   className={`${INPUT_STYLES.base} ${fieldErrors.email ? "border-red-500 focus:border-red-500" : ""}`}
                 />
                 {fieldErrors.email && <p className="mt-1 text-xs font-medium text-red-600 dark:text-red-400">{fieldErrors.email}</p>}
-              </div>
-              <div className="flex items-end pb-2">
-                <label className="inline-flex items-center gap-2.5 text-sm font-medium text-stone-700 dark:text-stone-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(form.is_active)}
-                    onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
-                    className="h-4 w-4 rounded border-stone-300 text-amber-500 focus:ring-amber-500"
-                  />
-                  <span>Active guest profile (allow bookings)</span>
-                </label>
               </div>
             </div>
           </div>
@@ -907,11 +783,6 @@ export default function VillaGuests() {
                   <span className="font-mono text-xs px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold">
                     {profileData.guest_reference}
                   </span>
-                  <StatusBadge
-                    status={profileData.is_active ? "ACTIVE" : "INACTIVE"}
-                    label={profileData.is_active ? "Active" : "Inactive"}
-                    size="sm"
-                  />
                 </div>
                 <div className="text-xs text-stone-600 dark:text-stone-300 flex flex-wrap gap-x-4 gap-y-1 pt-1">
                   <span>Phone: {profileData.phone}</span>
